@@ -1,0 +1,23 @@
+{
+  "name": "flop-agent",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "FLOP Devnet/Testnet agent helper: wallet, faucet, gateway enrollment, one inference, settlement status",
+  "bin": {
+    "flop-agent": "./flop-agent.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node flop-agent.mjs",
+    "status": "node flop-agent.mjs status"
+  },
+  "dependencies": {
+    "@flop-labs/cli": "^0.7.2",
+    "@polkadot/keyring": "^13.5.6",
+    "@polkadot/util": "^13.5.6",
+    "@polkadot/util-crypto": "^13.5.6"
+  }
+}

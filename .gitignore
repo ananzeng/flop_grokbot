@@ -1,0 +1,10 @@
+node_modules/
+data/
+*.keystore.json
+.keystore-password
+gateway-key
+devnet-gateway-key
+.enroll-challenge.json
+.enroll-response.json
+.generate-wallet.log
+.chat-response.json
