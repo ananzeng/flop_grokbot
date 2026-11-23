@@ -8,6 +8,7 @@ import {
   parseRetryAfter,
   computeBackoffMs,
   classifyHttp,
+  classifyReceiptState,
   isAlreadyFunded,
   isFaucetDailyLimit,
   isAlreadyEnrolled,
@@ -228,6 +229,28 @@ test('sleepWithAbort throws immediately if already aborted', async () => {
   const ac = new AbortController();
   ac.abort();
   await assert.rejects(() => sleepWithAbort(1000, ac.signal), (err) => isAbortError(err));
+});
+
+test('classifyReceiptState: reserved/estimated pending, settled success, released without channel is retryable', () => {
+  assert.equal(classifyReceiptState({ state: 'reserved' }).kind, 'pending');
+  assert.equal(classifyReceiptState({ state: 'estimated' }).kind, 'pending');
+  assert.equal(classifyReceiptState({ state: 'settled', settled_spend: 0.01 }).kind, 'settled');
+  const released = classifyReceiptState({
+    state: 'released',
+    response_status: 503,
+    reserved_spend: 7.2e-05,
+    settled_spend: null,
+    channel_id: null,
+    terminal_event: null,
+  });
+  assert.equal(released.kind, 'released');
+  assert.equal(released.hasChannel, false);
+});
+
+test('classifyReceiptState: released with channel or settled spend is terminal (do not resend)', () => {
+  assert.equal(classifyReceiptState({ state: 'released', channel_id: '0xabc' }).kind, 'terminal-failed');
+  assert.equal(classifyReceiptState({ state: 'released', settled_spend: 0.002 }).kind, 'terminal-failed');
+  assert.equal(classifyReceiptState({ state: 'failed' }).kind, 'terminal-failed');
 });
 
 await run();

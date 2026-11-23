@@ -219,6 +219,39 @@ export function shouldRetryKind(kind) {
   return kind === 'retry' || kind === 'wait-reset';
 }
 
+/**
+ * FLOP gateway receipt states: reserved, estimated, settled, released.
+ * reserved/estimated = in flight (keep polling, never resend).
+ * settled = success.
+ * released = reservation dropped; typically a failed request with no channel and no charge.
+ */
+export function classifyReceiptState(receipt) {
+  if (!receipt || typeof receipt !== 'object') return { kind: 'none', state: null, hasChannel: false };
+  const st = String(receipt.state || receipt.status || receipt.settlementStatus || '').toLowerCase();
+  const hasChannel = Boolean(receipt.channel_id || receipt.channelId);
+  const settledSpend = receipt.settled_spend ?? receipt.settledSpend ?? null;
+  const settledNum = settledSpend == null || settledSpend === '' ? null : Number(settledSpend);
+  const hasTerminal = Boolean(receipt.terminal_event || receipt.terminalEvent);
+
+  if (st === 'settled') return { kind: 'settled', state: st, hasChannel };
+  if (['reserved', 'estimated', 'pending', 'processing', 'open'].includes(st)) {
+    return { kind: 'pending', state: st, hasChannel };
+  }
+  if (st === 'released') {
+    // A channel or a positive settled spend means we must not start another payment.
+    if (hasChannel || (settledNum != null && settledNum > 0) || hasTerminal) {
+      return { kind: 'terminal-failed', state: st, hasChannel };
+    }
+    return { kind: 'released', state: st, hasChannel };
+  }
+  if (['failed', 'rejected', 'error', 'cancelled', 'canceled'].includes(st)) {
+    return { kind: 'terminal-failed', state: st, hasChannel };
+  }
+  if (!st) return { kind: 'unknown', state: st, hasChannel };
+  return { kind: 'pending', state: st, hasChannel };
+}
+
+
 export async function sleepWithAbort(ms, signal) {
   if (signal?.aborted) {
     const err = new Error('aborted');

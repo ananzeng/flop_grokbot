@@ -22,6 +22,8 @@ import {
   extractRetryAfterMs,
   shouldRetryKind,
   sleepWithAbort,
+  classifyReceiptState,
+  computeBackoffMs,
 } from './retry.mjs';
 
 const require = createRequire(import.meta.url);
@@ -989,7 +991,7 @@ function isPendingInference(state) {
   const st = String(state.lastInferenceStatus || '').toLowerCase();
   const rec = String(state.lastReceiptState || '').toLowerCase();
   if (rec === 'settled' || st === 'settled') return false;
-  if (['rejected', 'not_accepted', 'terminal-failed'].includes(st)) return false;
+  if (['rejected', 'not_accepted', 'terminal-failed', 'released'].includes(st)) return false;
   if (!st) return rec !== 'settled';
   return true;
 }
@@ -1058,18 +1060,28 @@ async function waitForInferenceOutcome(ctx, { key, idem, nonceBefore, info }) {
     if (receipt) {
       const lastState = receipt.state || receipt.status || receipt.settlementStatus;
       writePublicFile(join(ctx.dir, 'public-receipt.json'), redact(receipt));
-      log(`收據狀態：${lastState || '未知'}`);
-      const st = String(lastState || '').toLowerCase();
-      if (st === 'settled') {
+      const recCls = classifyReceiptState(receipt);
+      const extra = [];
+      if (receipt.response_status != null) extra.push(`response_status=${receipt.response_status}`);
+      if (receipt.reserved_spend != null) extra.push(`reserved_spend=${receipt.reserved_spend}`);
+      if (receipt.settled_spend != null) extra.push(`settled_spend=${receipt.settled_spend}`);
+      if (receipt.channel_id) extra.push('有 channel');
+      log(`收據狀態：${lastState || '未知'}${extra.length ? `（${extra.join('，')}）` : ''}`);
+      if (recCls.kind === 'settled') {
         const txHash = pickTxHash(receipt);
         saveState(ctx.stateFile, { lastRequestId: idem, lastInferenceStatus: 'settled', lastReceiptState: lastState, lastSettlementTx: txHash || loadState(ctx.stateFile).lastSettlementTx || null });
         return { kind: 'settled', receipt, lastState, txHash };
       }
-      if (['failed', 'rejected', 'error', 'cancelled', 'canceled'].includes(st)) {
+      if (recCls.kind === 'terminal-failed') {
         saveState(ctx.stateFile, { lastRequestId: idem, lastInferenceStatus: 'terminal-failed', lastReceiptState: lastState });
         return { kind: 'terminal-failed', receipt, lastState, txHash: pickTxHash(receipt) };
       }
-      log('收據尚在處理，繼續等候結算，不會重送推論。');
+      if (recCls.kind === 'released') {
+        log('收據為 released：請求失敗、保留額度已釋放，沒有 channel 時通常不會上鏈扣款。不會繼續空等結算，也不會用同一把 Idempotency-Key 重送。');
+        saveState(ctx.stateFile, { lastRequestId: idem, lastInferenceStatus: 'released', lastReceiptState: lastState });
+        return { kind: 'released', receipt, lastState, txHash: pickTxHash(receipt) };
+      }
+      log('收據尚在處理（reserved／estimated 等），繼續等候結算，不會重送推論。');
     } else {
       log('收據尚不存在，先核對鏈上 nonce，不會重送推論。');
       const acc = await explorerAccount(ctx.net, info.address);
@@ -1137,7 +1149,14 @@ async function cmdInfer(ctx, flags) {
     if (outcome.kind === 'terminal-failed') {
       throw new RetryStopError('收據顯示此次推論已結束且失敗，不會重送以免重複扣款。請用 status 查詳情。', { exitCode: 5, extra: redact(outcome.receipt) });
     }
-    log('已確認前一次請求未被接受。將用同一個 Idempotency-Key 再送一次，避免重複扣款。');
+    if (outcome.kind === 'released') {
+      const delay = computeBackoffMs(1, retryCfg());
+      log(`先前那一次推論的收據是 released（未結算、通常未扣款）。將改用新的 Idempotency-Key 再試，因為同一把 key 可能只會得到同一張已釋放的收據。先等候 ${(delay / 1000).toFixed(1)} 秒。`);
+      await sleepWithAbort(delay, getAbortSignal());
+      idem = null;
+    } else {
+      log('已確認前一次請求未被接受。將用同一個 Idempotency-Key 再送一次，避免重複扣款。');
+    }
   } else if (state.lastRequestId && String(state.lastInferenceStatus || state.lastReceiptState || '').toLowerCase() === 'settled') {
     idem = randomUUID();
   } else {
@@ -1145,6 +1164,8 @@ async function cmdInfer(ctx, flags) {
   }
 
   if (!idem) idem = randomUUID();
+  let sendAttempts = 0;
+  let lastRetryAfterMs = null;
 
   while (true) {
     await waitForHealth(ctx.net, '發推論');
@@ -1155,7 +1176,12 @@ async function cmdInfer(ctx, flags) {
     const model = flags.model || me.json.scope?.model || me.json.model || state.model;
     if (!model) throw new RetryStopError('不知道該用哪個模型。請重新 enroll，或用 --model 指定註冊回傳的模型。', { exitCode: 5 });
 
-    log(`即將發恰好一次推論。模型：${model}，max_tokens=64，Idempotency-Key 已寫入本機公開檔。同一個未確認的請求只會用同一把 key，不會另開新的付款。`);
+    sendAttempts += 1;
+    const cfg = retryCfg();
+    if (cfg.max > 0 && sendAttempts > cfg.max) {
+      throw new RetryStopError(`推論已嘗試 ${sendAttempts - 1} 次仍未結算，已達 RETRY_MAX=${cfg.max}，停止以免持續打閘道。`, { exitCode: 5 });
+    }
+    log(`即將發恰好一次推論（第 ${sendAttempts} 次送出）。模型：${model}，max_tokens=64，Idempotency-Key 已寫入本機公開檔。同一個未確認的請求只會用同一把 key，不會另開新的付款。`);
     writePublicFile(join(ctx.dir, 'last-request-id.txt'), `${idem}\n`);
 
     const accBefore = await explorerAccount(ctx.net, info.address);
@@ -1181,6 +1207,7 @@ async function cmdInfer(ctx, flags) {
     writePublicFile(join(ctx.dir, 'public-chat.json'), { status: chat.status, request_id: idem, body: redact(chat.json) || (chat.text || '').slice(0, 2000) });
 
     const cls = classifyHttp(chat, { context: 'infer' });
+    lastRetryAfterMs = extractRetryAfterMs(chat);
     let receiptHint = null;
     if (chat.ok) {
       saveState(ctx.stateFile, { lastRequestId: idem, lastInferenceStatus: 'sent' });
@@ -1206,6 +1233,15 @@ async function cmdInfer(ctx, flags) {
     }
     if (outcome.kind === 'terminal-failed') {
       throw new RetryStopError('收據顯示此次推論已結束且失敗，不會重送以免重複扣款。請用 status 查詳情。', { exitCode: 5, extra: redact(outcome.receipt) });
+    }
+    if (outcome.kind === 'released') {
+      const delay = computeBackoffMs(sendAttempts, retryCfg(), lastRetryAfterMs);
+      const raNote = lastRetryAfterMs != null ? '（已遵守 Retry-After）' : '';
+      lastRetryAfterMs = null;
+      log(`將在 ${(delay / 1000).toFixed(1)} 秒後用新的 Idempotency-Key 再試${raNote}（不會重送已釋放的那一次）。按 Ctrl-C 可結束。`);
+      await sleepWithAbort(delay, getAbortSignal());
+      idem = randomUUID();
+      continue;
     }
     log('已確認此次請求未被接受（無收據、鏈上 nonce 未變、無結算交易）。將用同一個 Idempotency-Key 再送一次。');
   }

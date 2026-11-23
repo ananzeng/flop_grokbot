@@ -169,7 +169,8 @@ export FLOP_EXPLORER_URL=
 | `wallet_unfunded`（常為 HTTP 403） | 閘道認為已定案可用餘額低於門檻（預設 ≥ 1 FLOP）。 | 先 `fund` 與 `status`。若瀏覽器已顯示 25 FLOP 仍出現此錯，多半是閘道沒看齊鏈或 `/health` 不健康，不是你沒領到幣。 |
 | 額度過期或用盡 | 公開錢包額度最長約 24 小時；重新註冊通常只換發 bearer，**不會**恢復已過期或用完的額度。 | 保留同一個錢包與紀錄。見 [issue #6](https://github.com/flop-labs/network/issues/6)。 |
 | HTTP 429 | 頻率限制。腳本會遵守 `Retry-After` 後再試。 | 不要另開新錢包，也不要另外密集重試。 |
-| HTTP 524 或請求逾時 | 多半是邊緣／閘道逾時，不代表鏈上一定沒入帳或收據一定失敗。 | 腳本會先查收據與鏈上 nonce，確認未被接受才用同一把 Idempotency-Key 再送。**不要**另外再送一次付費推論。也可用 `status` 查。 |
+| HTTP 524 或請求逾時 | 多半是邊緣／閘道逾時，不代表鏈上一定沒入帳或收據一定失敗。 | 腳本會先查收據與鏈上 nonce，確認未被接受才用同一把 Idempotency-Key 再送。若收據已是 released（未扣款），改用新的 key，並遵守回應裡的 Retry-After（例如 Cloudflare 524 常要求等 120 秒）。**不要**另外再送一次付費推論。也可用 `status` 查。 |
+| 收據狀態 `released` | 閘道已釋放保留額度，常見於回應 503 且沒有 `channel_id`，通常不會上鏈扣款。這是終態，不是「還在結算」。 | 腳本不會空等，也不會重送同一把 Idempotency-Key；確認未扣款後才會用新的 key 再試。 |
 | 水龍頭冷卻／每日上限 | 同一地址匿名檔約 24 小時一次。 | 已領過或餘額已滿 1 FLOP 會跳過。若回覆有重置時間，會等到那時再試同一個錢包；沒有重置時間則停止並說明，不會密集重打。不要改開新錢包迴圈領水。 |
 | `RUNTIME_INCOMPATIBLE` | CLI 太舊，對不上鏈上 runtime。 | 在腳本目錄重新 `npm install`，確認 `@flop-labs/cli` 為 0.7.2 或更新。 |
 
