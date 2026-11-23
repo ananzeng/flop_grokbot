@@ -86,14 +86,14 @@ chmod +x flop_agent.sh flop-agent.mjs
 # 先檢查閘道 /health，通過後才註冊。不會發推論
 ./flop_agent.sh --dir ~/flop-devnet-wallet enroll
 
-# 恰好一次短推論，並等待收據結算
+# 恰好一次短推論，並等待收據結算（結果不明時先查收據，不會盲目重送）
 ./flop_agent.sh --dir ~/flop-devnet-wallet infer
 
 # 查餘額、閘道健康、額度與最近收據
 ./flop_agent.sh --dir ~/flop-devnet-wallet status
 
 # 按順序跑完：重用或建立錢包 → 領水 → 註冊 → 一次推論 → 狀態
-# 任一步失敗就停止，不會改開新錢包重試
+# 暫時失敗會自動重試；確定無法進行的錯誤才會停止。不會改開新錢包。
 ./flop_agent.sh --dir ~/flop-devnet-wallet all
 ```
 
@@ -105,6 +105,29 @@ chmod +x flop_agent.sh flop-agent.mjs
 - `--model <slug>` 僅在你確定與註冊模型相同時使用
 
 每一步都會用**台北時間（UTC+8）**印出時間戳。凡是上鏈的項目，會盡量同時給出瀏覽器的**交易 URL** 與**區塊 URL**。閘道註冊本身不上鏈，腳本會明白寫出「沒有註冊交易」。
+
+## 暫時失敗會自動重試
+
+閘道健康檢查（例如 `/health` 回 503 `no_live_offers`）、水龍頭領水、閘道註冊，以及網路錯誤、逾時、HTTP 5xx、429，預設會**一直重試**直到成功，或你按下 Ctrl-C 乾淨結束。每次嘗試都會印出台北時間的日誌，並用指數退避（有抖動）；若回應帶有 `Retry-After`，會改等那個時間，即使比上限更長。
+
+這些情況**不會**無腦重試：
+
+- 400 / 401 / 403 這類確定的無效請求（`wallet_unfunded` 除外，那通常是閘道還沒看齊鏈，會繼續等）
+- 水龍頭顯示已領過、或餘額已滿 1 FLOP：視為成功並跳過，不會再送申請
+- 閘道顯示已註冊、或本機已有可用憑證：視為成功並跳過
+- 水龍頭已達每日上限或仍在冷卻：若回覆有重置時間，會等到那時再試同一個錢包；若沒有重置時間，會停止並說明原因，不會密集重打
+- **推論／付款**：請求一旦送出，若收據還在處理或結果不明，會先輪詢收據並核對鏈上 nonce／交易。只有在確認「未被接受」（等候期間沒有收據、nonce 未變、也沒有結算交易）時，才會用**同一個** Idempotency-Key 再送。不會另開新的付款，避免重複扣款。
+
+相關環境變數（也可寫在 `config.example.env` 裡再匯入）：
+
+```bash
+export RETRY_MAX=0          # 最多重試次數；0 或不設 = 不限次數
+export RETRY_BASE_MS=2000   # 起始等候（毫秒），之後指數退避
+export RETRY_MAX_MS=60000   # 退避上限（毫秒）
+export RETRY_JITTER=1       # 1 開啟隨機抖動，0 關閉
+# export INFER_CONFIRM_MS=600000  # 推論已送出但沒收據時，要等多久才視為未被接受
+# export RECEIPT_POLL_MS=15000    # 輪詢收據的間隔（毫秒）
+```
 
 ## 測試網怎麼用（網址不要猜）
 
@@ -140,14 +163,14 @@ export FLOP_EXPLORER_URL=
 
 | 情況 | 意思 | 建議 |
 | --- | --- | --- |
-| 閘道 `/health` 不是 `ok`，或 catalog 為 `no_live_offers` | 公開閘道不健康或沒有 live 模型／offer。`enroll`、`infer`、`all` 會在健康檢查失敗時停止。 | 先跑 `status`。等 `/health` 恢復再用**同一個錢包**重試。不要另開新錢包。 |
-| `wallet_enrollment_cap_reached`（常為 HTTP 503） | 新錢包註冊的共享 24 小時滾動名額已滿，不是午夜重置。 | 稍後用同一個錢包再 `enroll`。另開錢包也會佔同一個名額。見 [Agent onboarding FAQ](https://docs.flop.network/docs/agent-onboarding)。 |
-| `wallet_enrollment_unavailable` | 註冊服務故障，不是名額滿。 | 稍後用同一個錢包重試。 |
+| 閘道 `/health` 不是 `ok`，或 catalog 為 `no_live_offers` | 公開閘道不健康或沒有 live 模型／offer。`enroll`、`infer`、`all` 會一直等到健康檢查通過（或你按 Ctrl-C）。 | 可用 `status` 看目前狀態。腳本會用同一個錢包自動重試，不要另開新錢包。 |
+| `wallet_enrollment_cap_reached`（常為 HTTP 503） | 新錢包註冊的共享 24 小時滾動名額已滿，不是午夜重置。腳本會自動等候重試。 | 繼續用同一個錢包等即可。另開錢包也會佔同一個名額。見 [Agent onboarding FAQ](https://docs.flop.network/docs/agent-onboarding)。 |
+| `wallet_enrollment_unavailable` | 註冊服務故障，不是名額滿。腳本會自動重試。 | 繼續用同一個錢包等即可。 |
 | `wallet_unfunded`（常為 HTTP 403） | 閘道認為已定案可用餘額低於門檻（預設 ≥ 1 FLOP）。 | 先 `fund` 與 `status`。若瀏覽器已顯示 25 FLOP 仍出現此錯，多半是閘道沒看齊鏈或 `/health` 不健康，不是你沒領到幣。 |
 | 額度過期或用盡 | 公開錢包額度最長約 24 小時；重新註冊通常只換發 bearer，**不會**恢復已過期或用完的額度。 | 保留同一個錢包與紀錄。見 [issue #6](https://github.com/flop-labs/network/issues/6)。 |
-| HTTP 429 | 頻率限制。 | 看 `Retry-After`，到期後用同一個錢包再試，不要密集重試。 |
-| HTTP 524 或請求逾時 | 多半是邊緣／閘道逾時，不代表鏈上一定沒入帳或收據一定失敗。 | 用 `status` 查收據或水龍頭交易。**不要**立刻再送一次付費推論。 |
-| 水龍頭冷卻／拒絕 | 同一地址匿名檔約 24 小時一次。 | 腳本在餘額已滿 1 FLOP 時不會重送。請讀錯誤裡的 `reason`，不要改開新錢包迴圈領水。 |
+| HTTP 429 | 頻率限制。腳本會遵守 `Retry-After` 後再試。 | 不要另開新錢包，也不要另外密集重試。 |
+| HTTP 524 或請求逾時 | 多半是邊緣／閘道逾時，不代表鏈上一定沒入帳或收據一定失敗。 | 腳本會先查收據與鏈上 nonce，確認未被接受才用同一把 Idempotency-Key 再送。**不要**另外再送一次付費推論。也可用 `status` 查。 |
+| 水龍頭冷卻／每日上限 | 同一地址匿名檔約 24 小時一次。 | 已領過或餘額已滿 1 FLOP 會跳過。若回覆有重置時間，會等到那時再試同一個錢包；沒有重置時間則停止並說明，不會密集重打。不要改開新錢包迴圈領水。 |
 | `RUNTIME_INCOMPATIBLE` | CLI 太舊，對不上鏈上 runtime。 | 在腳本目錄重新 `npm install`，確認 `@flop-labs/cli` 為 0.7.2 或更新。 |
 
 ## 安全注意

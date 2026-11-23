@@ -11,11 +11,39 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createRequire } from 'node:module';
+import {
+  loadRetryConfig,
+  classifyHttp,
+  withRetry,
+  RetryableError,
+  RetryStopError,
+  isAbortError,
+  installSignalHandlers,
+  extractRetryAfterMs,
+  shouldRetryKind,
+  sleepWithAbort,
+} from './retry.mjs';
 
 const require = createRequire(import.meta.url);
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const TZ = 'Asia/Taipei';
 const TIME_LABEL = '台北時間 (UTC+8)';
+
+let abortController = new AbortController();
+function getAbortSignal() {
+  return abortController.signal;
+}
+function retryCfg() {
+  return loadRetryConfig();
+}
+function retryOpts(logAttempts = 'on-retry') {
+  return { config: retryCfg(), signal: getAbortSignal(), log, nowTaipei, logAttempts };
+}
+function logRetrySettings() {
+  const c = retryCfg();
+  const max = c.max === 0 ? '不限次數（RETRY_MAX=0）' : `${c.max} 次`;
+  log(`重試設定：最多 ${max}，起始間隔 ${c.baseMs} ms，上限 ${c.maxMs} ms，jitter=${c.jitter ? '開' : '關'}。暫時失敗會自動重試並遵守 Retry-After；確定無法進行的錯誤會停止。按 Ctrl-C 可結束。`);
+}
 
 const SECRET_KEY_RE = /^(key|api_key|apikey|authorization|bearer|token|mnemonic|secret|seed|privatekey|private_key|password|signature|secreturi|secret_uri)$/i;
 
@@ -42,8 +70,8 @@ const DEVNET = {
   source: 'official docs / flop.network/llms.txt',
 };
 
-function nowTaipei() {
-  const d = new Date();
+function nowTaipei(input) {
+  const d = input instanceof Date ? input : (input != null && input !== '' ? new Date(input) : new Date());
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: TZ,
     year: 'numeric',
@@ -63,18 +91,7 @@ function msToTaipei(ms) {
   const n = Number(ms);
   if (!Number.isFinite(n)) return String(ms);
   const d = n > 1e12 ? n : n * 1000;
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: TZ,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(new Date(d));
-  const g = (t) => parts.find((p) => p.type === t).value;
-  return `${g('year')}-${g('month')}-${g('day')} ${g('hour')}:${g('minute')}:${g('second')} ${TIME_LABEL}`;
+  return nowTaipei(new Date(d));
 }
 
 function log(msg) {
@@ -164,11 +181,11 @@ function usage() {
 指令：
   wallet create    在目錄內新建一個 sr25519（SS58 前綴 42）錢包。若已有 keystore 會拒絕另建。
   wallet           顯示現有錢包公開地址（不建立新的）。
-  fund             向官方匿名水龍頭申請 25 FLOP（餘額已滿 1 FLOP 則不會重送，避免 24 小時冷卻）。
-  enroll           先檢查 /health，通過後簽 challenge 並註冊閘道。不會發推論。
-  infer            用已註冊的閘道額度發恰好一次短推論，並等待收據結算。
+  fund             向官方匿名水龍頭申請 25 FLOP（餘額已滿 1 FLOP 或已領過則跳過，避免 24 小時冷卻）。
+  enroll           先等到閘道 /health 通過，再簽 challenge 並註冊。已有可用憑證則跳過。不會發推論。
+  infer            用已註冊的閘道額度發恰好一次短推論，並等待收據結算。已送出但結果不明時，先查收據，不會盲目重送。
   status           顯示餘額、閘道健康、額度（若已註冊）與最近收據。
-  all              依序：重用或建立錢包 → 領水 → 註冊 → 一次推論 → 狀態。任何一步失敗就停止。
+  all              依序：重用或建立錢包 → 領水 → 註冊 → 一次推論 → 狀態。暫時失敗會自動重試；確定無法進行才停止。
   help             顯示這段說明。
 
 常用選項：
@@ -177,6 +194,13 @@ function usage() {
   --keystore <路徑>    既有加密 keystore（預設為目錄內 wallet.keystore.json）
   --prompt <文字>      infer 的提示，預設為一句簡短問候
   --timeout-ms <毫秒>  HTTP 逾時，預設 30000；推論請求預設 120000
+
+重試（預設會一直重試暫時失敗，直到成功或 Ctrl-C）：
+  RETRY_MAX=0          最多重試次數，0 或不設表示不限次數
+  RETRY_BASE_MS=2000   起始等候（毫秒），之後指數退避
+  RETRY_MAX_MS=60000   退避上限（毫秒）；若伺服器回 Retry-After 更長，會改等那個時間
+  RETRY_JITTER=1       是否加隨機抖動（1/0）
+  INFER_CONFIRM_MS=600000  推論已送出但沒有收據時，要等多久（毫秒）才視為未被接受；未被接受才可用同一個 Idempotency-Key 再送
 
 環境變數與測試網占位請見 config.example.env 與 README.md。
 官方文件：${OFFICIAL_DOCS.integration}
@@ -356,7 +380,7 @@ function explainKnownError(code, status) {
   };
   if (code && map[code]) return map[code];
   if (status === 524) return '這通常是邊緣逾時，不代表交易一定失敗；可用 status 查收據，不要立刻重送付費推論。';
-  if (status === 429) return '請求過於頻繁。請等到 Retry-After（若有）再用同一個錢包重試，不要改開新錢包。';
+  if (status === 429) return '請求過於頻繁。腳本會遵守 Retry-After 後再以同一個錢包重試，不會改開新錢包。';
   return null;
 }
 
@@ -497,15 +521,38 @@ function healthSummary(res) {
   };
 }
 
-function stopIfUnhealthy(health, action) {
-  if (healthIsOk(health)) return;
-  const sum = healthSummary(health);
-  const hint = [];
-  hint.push(`要先通過閘道 /health 才能${action}。`);
-  hint.push(`目前健康檢查：HTTP ${sum.http || 0}，status=${sum.status}，connected=${sum.connected}`);
-  if (sum.catalog) hint.push(`catalog=${JSON.stringify(redact(sum.catalog))}`);
-  if (sum.status === 'timeout' || health.status === 524) hint.push('這次是逾時或 524，請稍後再試，不要改開新錢包。');
-  fail(hint.join('\n'), 2, sum);
+async function waitForHealth(net, action) {
+  return withRetry(`閘道健康檢查（${action}）`, async () => {
+    const health = await getHealth(net);
+    const cls = classifyHttp(health, { context: 'health' });
+    if (cls.kind === 'ok' && healthIsOk(health)) {
+      log(`閘道 /health 正常：${JSON.stringify(healthSummary(health))}`);
+      return health;
+    }
+    const sum = healthSummary(health);
+    const d = describeHttpError(health);
+    throw new RetryableError(
+      `閘道尚未就緒，還不能${action}：HTTP ${sum.http || 0}，status=${sum.status}，catalog=${JSON.stringify(redact(sum.catalog) || null)}；${d.text}`,
+      { retryAfterMs: cls.retryAfterMs, extra: sum, code: cls.code },
+    );
+  }, retryOpts('always'));
+}
+
+async function httpRetry(label, context, method, url, opts) {
+  return withRetry(label, async () => {
+    const res = await http(method, url, opts);
+    const cls = classifyHttp(res, { context });
+    if (cls.kind === 'ok') return res;
+    if (cls.kind === 'skip') {
+      res.classify = cls;
+      return res;
+    }
+    const d = describeHttpError(res);
+    if (cls.kind === 'permanent' || cls.kind === 'stop') {
+      throw new RetryStopError(`${label}失敗：${d.text}`, { extra: d.body, code: cls.code, exitCode: 1 });
+    }
+    throw new RetryableError(d.text, { retryAfterMs: cls.retryAfterMs, extra: d.body, code: cls.code });
+  }, retryOpts('on-retry'));
 }
 
 async function cmdWallet(ctx, sub) {
@@ -681,116 +728,216 @@ async function cmdFund(ctx) {
   const info = requireWallet(ctx);
   log(`準備為 ${info.address} 申請測試 FLOP。`);
   log(`帳戶頁：${explorerAccountUrl(ctx.net, info.address)}`);
-  const acc = await explorerAccount(ctx.net, info.address);
-  if (acc.ok && acc.json) {
-    const flop = Number(flopFromRaw(acc.json.balance ?? acc.json.free));
-    log(`目前瀏覽器餘額：${flopFromRaw(acc.json.balance ?? acc.json.free)} FLOP`);
-    if (flop >= 1) {
-      log('餘額已達註冊門檻（至少 1 FLOP），不再向水龍頭重送，以免觸發同一地址 24 小時冷卻。');
-      const state = loadState(ctx.stateFile);
-      if (state.lastFaucetTx) await printTxUrls(ctx.net, state.lastFaucetTx);
-      return { skipped: true, balance: flop, address: info.address };
+
+  const fundUrl = `${ctx.net.faucetUrl.replace(/\/$/, '')}/fund`;
+  const limitsUrl = `${ctx.net.faucetUrl.replace(/\/$/, '')}/limits`;
+
+  const result = await withRetry('水龍頭領水', async () => {
+    const acc = await explorerAccount(ctx.net, info.address);
+    const accCls = classifyHttp(acc, { context: 'explorer' });
+    if (!acc.ok && shouldRetryKind(accCls.kind)) {
+      throw new RetryableError(`無法讀取瀏覽器帳戶：${describeHttpError(acc).text}`, { retryAfterMs: accCls.retryAfterMs, extra: accCls });
     }
-  }
-  const limits = await http('GET', `${ctx.net.faucetUrl.replace(/\/$/, '')}/limits`, { timeoutMs: 20_000 });
-  if (limits.ok && limits.json) {
-    const st = limits.json.faucet?.status || limits.json.status;
-    log(`水龍頭 limits：status=${st ?? '未知'}`);
-    if (st && st !== 'open') log(`注意：水龍頭目前不是 open（${st}）。仍會嘗試一次申請，失敗則停止。`);
-  }
-  log(`正在 POST ${ctx.net.faucetUrl.replace(/\/$/, '')}/fund …`);
-  const fund = await http('POST', `${ctx.net.faucetUrl.replace(/\/$/, '')}/fund`, {
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: { address: info.address },
-    timeoutMs: 60_000,
-  });
-  if (!fund.ok || !fund.json?.success) {
+    if (acc.ok && acc.json) {
+      const raw = flopFromRaw(acc.json.balance ?? acc.json.free);
+      const flop = Number(raw);
+      log(`目前瀏覽器餘額：${raw} FLOP`);
+      if (flop >= 1) {
+        log('餘額已達註冊門檻（至少 1 FLOP），不再向水龍頭重送，以免觸發同一地址 24 小時冷卻。');
+        const state = loadState(ctx.stateFile);
+        if (state.lastFaucetTx) await printTxUrls(ctx.net, state.lastFaucetTx);
+        return { skipped: true, balance: flop, address: info.address, txHash: state.lastFaucetTx || null };
+      }
+    }
+
+    const state = loadState(ctx.stateFile);
+    if (state.lastFaucetTx) {
+      const found = await lookupTx(ctx.net, state.lastFaucetTx);
+      if (found?.tx) {
+        log('發現先前水龍頭交易已上鏈，改為等候到帳，不會再送申請。');
+        return { skipped: false, txHash: state.lastFaucetTx, address: info.address, alreadyPosted: true };
+      }
+    }
+
+    const limits = await http('GET', limitsUrl, { timeoutMs: 20_000 });
+    if (limits.ok && limits.json) {
+      const st = limits.json.faucet?.status || limits.json.status;
+      log(`水龍頭 limits：status=${st ?? '未知'}`);
+      if (st && st !== 'open') {
+        throw new RetryableError(`水龍頭目前不是 open（${st}），等候後再試。`, { retryAfterMs: extractRetryAfterMs(limits) });
+      }
+    } else if (!limits.ok) {
+      log(`讀取水龍頭 limits 暫時失敗：${describeHttpError(limits).text}，仍會嘗試申請。`);
+    }
+
+    log(`正在 POST ${fundUrl} …`);
+    const fund = await http('POST', fundUrl, {
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: { address: info.address },
+      timeoutMs: 60_000,
+    });
+    const cls = classifyHttp(fund, { context: 'faucet' });
     const d = describeHttpError(fund);
-    const why = explainKnownError(d.code, d.status);
-    fail(`水龍頭拒絕或失敗：${d.text}${why ? `\n${why}` : ''}\n請不要改開新錢包來回試。`, 6, d.body);
-  }
-  const txHash = fund.json.txHash || fund.json.tx_hash;
-  log(`水龍頭回覆成功：${fund.json.amount ?? 25} FLOP，tier=${fund.json.tier ?? 'anonymous'}，status=${fund.json.status ?? 'n/a'}`);
-  if (!txHash) log('回覆沒有 txHash，改以帳戶餘額確認。');
-  let found = null;
+
+    if (cls.kind === 'skip') {
+      log(`水龍頭回覆此地址已領過（${cls.reason}）。改以餘額確認，不會再送申請。`);
+      return { skipped: true, pendingConfirm: true, address: info.address, txHash: fund.json?.txHash || fund.json?.tx_hash || state.lastFaucetTx || null };
+    }
+    if (cls.kind === 'wait-reset') {
+      const when = cls.retryAfterMs != null ? nowTaipei(new Date(Date.now() + cls.retryAfterMs)) : '未知';
+      throw new RetryableError(
+        `水龍頭已達每日上限或仍在冷卻。等到重置時間（約 ${when}）再以同一個錢包申請，不會密集重試。`,
+        { retryAfterMs: cls.retryAfterMs, extra: d.body, code: cls.code },
+      );
+    }
+    if (cls.kind === 'stop') {
+      throw new RetryStopError(
+        `水龍頭已達每日上限或仍在冷卻，且回覆沒有重置時間。請稍後再用同一個錢包執行 fund，不要改開新錢包、也不要密集重試。\n${d.text}`,
+        { exitCode: 6, extra: d.body, code: cls.code },
+      );
+    }
+    if (!fund.ok || fund.json?.success === false) {
+      if (shouldRetryKind(cls.kind) || cls.kind === 'retry') {
+        throw new RetryableError(`水龍頭暫時失敗：${d.text}`, { retryAfterMs: cls.retryAfterMs, extra: d.body, code: cls.code });
+      }
+      const why = explainKnownError(d.code, d.status);
+      throw new RetryStopError(`水龍頭拒絕：${d.text}${why ? `\n${why}` : ''}\n請不要改開新錢包來回試。`, { exitCode: 6, extra: d.body, code: d.code });
+    }
+
+    const txHash = fund.json?.txHash || fund.json?.tx_hash || null;
+    log(`水龍頭回覆成功：${fund.json?.amount ?? 25} FLOP，tier=${fund.json?.tier ?? 'anonymous'}，status=${fund.json?.status ?? 'n/a'}`);
+    if (!txHash) log('回覆沒有 txHash，改以帳戶餘額確認。');
+    else saveState(ctx.stateFile, { address: info.address, lastFaucetTx: txHash });
+    return { skipped: false, txHash, address: info.address, alreadyPosted: true };
+  }, retryOpts('always'));
+
+  if (result.skipped && result.balance != null && !result.pendingConfirm) return result;
+  await confirmFaucet(ctx, info, result.txHash || null);
+  return result;
+}
+
+async function confirmFaucet(ctx, info, txHash) {
   if (txHash) {
-    for (let i = 0; i < 12; i++) {
-      found = await lookupTx(ctx.net, txHash);
-      if (found.tx) break;
-      await sleep(3000);
-    }
-    if (found?.tx) {
-      printChainItem(ctx.net, {
-        title: '水龍頭交易已上鏈。',
-        txHash,
-        blockHash: found.block?.hash || found.tx.blockHash,
-        blockNumber: found.block?.number ?? found.tx.blockNumber,
-        timestamp: found.block?.timestamp ?? found.tx.timestamp,
-      });
-      saveState(ctx.stateFile, {
-        address: info.address,
-        lastFaucetTx: txHash,
-        lastFaucetBlock: found.block?.hash || found.tx.blockHash,
-        lastFaucetBlockNumber: found.block?.number ?? found.tx.blockNumber,
-        lastFaucetTimestamp: found.block?.timestamp ?? found.tx.timestamp,
-      });
-    } else {
-      log(`已有交易哈希，但瀏覽器暫時查不到明細：${explorerTxUrl(ctx.net, txHash)}`);
-      saveState(ctx.stateFile, { address: info.address, lastFaucetTx: txHash });
-    }
+    await withRetry('確認水龍頭交易上鏈', async () => {
+      const found = await lookupTx(ctx.net, txHash);
+      if (found?.tx) {
+        printChainItem(ctx.net, {
+          title: '水龍頭交易已上鏈。',
+          txHash,
+          blockHash: found.block?.hash || found.tx.blockHash,
+          blockNumber: found.block?.number ?? found.tx.blockNumber,
+          timestamp: found.block?.timestamp ?? found.tx.timestamp,
+        });
+        saveState(ctx.stateFile, {
+          address: info.address,
+          lastFaucetTx: txHash,
+          lastFaucetBlock: found.block?.hash || found.tx.blockHash,
+          lastFaucetBlockNumber: found.block?.number ?? found.tx.blockNumber,
+          lastFaucetTimestamp: found.block?.timestamp ?? found.tx.timestamp,
+        });
+        return found;
+      }
+      throw new RetryableError(`已有交易哈希，但瀏覽器暫時查不到明細：${explorerTxUrl(ctx.net, txHash)}`);
+    }, retryOpts('on-retry'));
   }
-  let balance = null;
-  for (let i = 0; i < 15; i++) {
+
+  await withRetry('確認測試幣到帳', async () => {
     const again = await explorerAccount(ctx.net, info.address);
+    const cls = classifyHttp(again, { context: 'explorer' });
     if (again.ok && again.json && Number(flopFromRaw(again.json.balance ?? again.json.free)) > 0) {
-      balance = flopFromRaw(again.json.balance ?? again.json.free);
+      const balance = flopFromRaw(again.json.balance ?? again.json.free);
       log(`到帳確認：瀏覽器餘額 ${balance} FLOP`);
-      break;
+      return balance;
     }
-    await sleep(2000);
-  }
-  if (balance == null) log('尚未在瀏覽器看到餘額變化，請稍後執行 status 再查。');
-  return { skipped: false, txHash, balance, address: info.address };
+    if (!again.ok && shouldRetryKind(cls.kind)) {
+      throw new RetryableError(`無法讀取瀏覽器帳戶：${describeHttpError(again).text}`, { retryAfterMs: cls.retryAfterMs });
+    }
+    throw new RetryableError('瀏覽器尚未看到餘額變化，繼續等候到帳，不會再向水龍頭申請。');
+  }, retryOpts('on-retry'));
 }
 
 async function cmdEnroll(ctx) {
   const info = requireWallet(ctx);
   log(`準備為 ${info.address} 註冊閘道。註冊是 HTTP 發憑證，通常不會產生鏈上交易。`);
-  const acc = await explorerAccount(ctx.net, info.address);
-  if (acc.ok && acc.json) {
-    log(`註冊前瀏覽器餘額：${flopFromRaw(acc.json.balance ?? acc.json.free)} FLOP（這是鏈上數字，閘道仍可能回報 wallet_unfunded）。`);
-  }
-  const health = await getHealth(ctx.net);
-  stopIfUnhealthy(health, '註冊閘道');
-  log('閘道 /health 正常，開始索取 challenge。');
 
-  const { pair } = await loadSigner(ctx);
-  const { u8aToHex, stringToU8a } = require('@polkadot/util');
-  const challenge = await http('GET', `${ctx.net.apiUrl}/enroll/wallet/challenge?address=${encodeURIComponent(info.address)}`, { timeoutMs: 30_000 });
-  writeSecretFile(join(ctx.dir, '.enroll-challenge.json'), { status: challenge.status, body: challenge.json || challenge.text });
-  if (!challenge.ok || !challenge.json?.message) {
-    const d = describeHttpError(challenge);
-    fail(`取得 challenge 失敗：${d.text}`, 3, d.body);
+  const existing = readGatewayKey(ctx);
+  if (existing) {
+    const me = await http('GET', `${ctx.net.apiUrl}/keys/me`, {
+      headers: { Authorization: `Bearer ${existing}`, Accept: 'application/json' },
+      timeoutMs: 20_000,
+    });
+    if (me.ok && me.json) {
+      log('此目錄已有可用的閘道憑證，視為已註冊，不會重送註冊。');
+      if (me.json.model) log(`模型：${me.json.model}`);
+      if (me.json.remaining_quota != null) log(`remaining_quota：${me.json.remaining_quota} FLOP（這是閘道額度，不是錢包餘額）`);
+      if (me.json.expires_at) log(`額度到期：${msToTaipei(me.json.expires_at) || me.json.expires_at}`);
+      return { skipped: true, alreadyEnrolled: true, model: me.json.model, remaining_quota: me.json.remaining_quota, expires_at: me.json.expires_at };
+    }
+    log('既有閘道憑證目前無法使用，將重新註冊。');
   }
-  const message = challenge.json.message;
-  const signature = u8aToHex(pair.sign(stringToU8a(message)));
-  const enroll = await http('POST', `${ctx.net.apiUrl}/enroll/wallet`, {
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: { address: info.address, message, signature },
-    timeoutMs: 45_000,
-  });
-  writeSecretFile(join(ctx.dir, '.enroll-response.json'), { status: enroll.status, headers: enroll.headers, body: enroll.json || enroll.text });
 
-  if (![200, 201].includes(enroll.status) || !enroll.json?.key) {
+  const acc0 = await explorerAccount(ctx.net, info.address);
+  if (acc0.ok && acc0.json) {
+    log(`註冊前瀏覽器餘額：${flopFromRaw(acc0.json.balance ?? acc0.json.free)} FLOP（這是鏈上數字，閘道仍可能回報 wallet_unfunded）。`);
+  }
+
+  await waitForHealth(ctx.net, '註冊閘道');
+
+  return withRetry('閘道註冊', async () => {
+    const { pair } = await loadSigner(ctx);
+    const { u8aToHex, stringToU8a } = require('@polkadot/util');
+    const challenge = await http('GET', `${ctx.net.apiUrl}/enroll/wallet/challenge?address=${encodeURIComponent(info.address)}`, { timeoutMs: 30_000 });
+    writeSecretFile(join(ctx.dir, '.enroll-challenge.json'), { status: challenge.status, body: challenge.json || challenge.text });
+    const chCls = classifyHttp(challenge, { context: 'challenge' });
+    if (!challenge.ok || !challenge.json?.message) {
+      const d = describeHttpError(challenge);
+      if (shouldRetryKind(chCls.kind) || chCls.kind === 'retry') {
+        throw new RetryableError(`取得 challenge 失敗：${d.text}`, { retryAfterMs: chCls.retryAfterMs, extra: d.body, code: chCls.code });
+      }
+      throw new RetryStopError(`取得 challenge 失敗：${d.text}`, { exitCode: 3, extra: d.body, code: d.code });
+    }
+    const message = challenge.json.message;
+    const signature = u8aToHex(pair.sign(stringToU8a(message)));
+    const enroll = await http('POST', `${ctx.net.apiUrl}/enroll/wallet`, {
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: { address: info.address, message, signature },
+      timeoutMs: 45_000,
+    });
+    writeSecretFile(join(ctx.dir, '.enroll-response.json'), { status: enroll.status, headers: enroll.headers, body: enroll.json || enroll.text });
+    const cls = classifyHttp(enroll, { context: 'enroll' });
     const d = describeHttpError(enroll);
+
+    if (cls.kind === 'skip') {
+      if (enroll.json?.key) {
+        log('閘道回覆此錢包已註冊，並提供憑證，將寫入本機（不會顯示內容）。');
+        return saveEnrollment(ctx, info, enroll);
+      }
+      if (readGatewayKey(ctx)) {
+        log('閘道回覆此錢包已註冊，沿用本機既有憑證。');
+        return { skipped: true, alreadyEnrolled: true };
+      }
+      throw new RetryStopError(`閘道表示已註冊，但回覆沒有憑證，本機也沒有可用的 gateway-key。${d.text}`, { exitCode: 4, extra: d.body, code: cls.code });
+    }
+
+    if ([200, 201].includes(enroll.status) && enroll.json?.key) {
+      return saveEnrollment(ctx, info, enroll);
+    }
+
+    if (shouldRetryKind(cls.kind) || cls.kind === 'retry') {
+      const why = explainKnownError(d.code, d.status);
+      throw new RetryableError(`閘道註冊暫時失敗：${d.text}${why ? `；${why}` : ''}`, { retryAfterMs: cls.retryAfterMs, extra: d.body, code: cls.code });
+    }
+
     const why = explainKnownError(d.code, d.status);
     const accAfter = await explorerAccount(ctx.net, info.address);
     const extra = [];
     if (accAfter.ok && accAfter.json) extra.push(`鏈上瀏覽器仍顯示 ${flopFromRaw(accAfter.json.balance ?? accAfter.json.free)} FLOP，nonce ${accAfter.json.nonce}。`);
     extra.push('此次註冊沒有鏈上交易。');
-    fail(`閘道註冊失敗：${d.text}${why ? `\n${why}` : ''}\n${extra.join('\n')}`, 4, d.body);
-  }
+    throw new RetryStopError(`閘道註冊失敗：${d.text}${why ? `\n${why}` : ''}\n${extra.join('\n')}`, { exitCode: 4, extra: d.body, code: d.code });
+  }, retryOpts('always'));
+}
 
+function saveEnrollment(ctx, info, enroll) {
   writeSecretFile(ctx.gatewayKey, `${enroll.json.key}\n`);
   const pub = {
     ok: true,
@@ -817,10 +964,6 @@ async function cmdEnroll(ctx) {
   log(`額度到期：${pub.expires_at_taipei || pub.expires_at}`);
   log(`憑證已寫入 ${ctx.gatewayKey}（權限 600），不會顯示內容。`);
   log('閘道註冊本身不上鏈，因此沒有註冊交易或區塊 URL。');
-  const acc2 = await explorerAccount(ctx.net, info.address);
-  if (acc2.ok && acc2.json) {
-    log(`註冊後錢包 nonce 仍為 ${acc2.json.nonce}、txCount ${acc2.json.txCount ?? 'n/a'}（若沒變，代表沒有新的鏈上交易）。`);
-  }
   return pub;
 }
 
@@ -831,129 +974,245 @@ function pickTxHash(receipt) {
     receipt.evidence?.tx_hash || null;
 }
 
-async function cmdInfer(ctx, flags) {
-  const info = requireWallet(ctx);
-  const key = readGatewayKey(ctx);
-  if (!key) fail('還沒有閘道憑證。請先成功執行 enroll。', 5);
-  const health = await getHealth(ctx.net);
-  stopIfUnhealthy(health, '發推論');
+function inferConfirmMs() {
+  const n = Number(process.env.INFER_CONFIRM_MS || 600_000);
+  return Number.isFinite(n) && n >= 10_000 ? n : 600_000;
+}
 
-  const me = await http('GET', `${ctx.net.apiUrl}/keys/me`, {
+function receiptPollMs() {
+  const n = Number(process.env.RECEIPT_POLL_MS || 15_000);
+  return Number.isFinite(n) && n >= 1000 ? n : 15_000;
+}
+
+function isPendingInference(state) {
+  if (!state?.lastRequestId) return false;
+  const st = String(state.lastInferenceStatus || '').toLowerCase();
+  const rec = String(state.lastReceiptState || '').toLowerCase();
+  if (rec === 'settled' || st === 'settled') return false;
+  if (['rejected', 'not_accepted', 'terminal-failed'].includes(st)) return false;
+  if (!st) return rec !== 'settled';
+  return true;
+}
+
+async function fetchKeysMe(ctx, key) {
+  return httpRetry('讀取閘道額度', 'keys', 'GET', `${ctx.net.apiUrl}/keys/me`, {
     headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' },
     timeoutMs: 20_000,
   });
+}
+
+function assertQuotaUsable(me) {
   if (!me.ok || !me.json) {
     const d = describeHttpError(me);
     const why = explainKnownError(d.code, d.status);
-    fail(`無法讀取閘道額度：${d.text}${why ? `\n${why}` : ''}`, 5, d.body);
+    throw new RetryStopError(`無法讀取閘道額度：${d.text}${why ? `\n${why}` : ''}`, { exitCode: 5, extra: d.body, code: d.code });
   }
   if (me.json.expires_at && Date.now() > Number(me.json.expires_at)) {
-    fail(`閘道額度已於 ${msToTaipei(me.json.expires_at)} 過期。重新註冊通常不能恢復過期額度。見 ${OFFICIAL_DOCS.issue6}`, 5, redact(me.json));
+    throw new RetryStopError(`閘道額度已於 ${msToTaipei(me.json.expires_at)} 過期。重新註冊通常不能恢復過期額度。見 ${OFFICIAL_DOCS.issue6}`, { exitCode: 5, extra: redact(me.json) });
   }
   if (me.json.remaining_quota != null && Number(me.json.remaining_quota) <= 0) {
-    fail('閘道額度已用完（remaining_quota ≤ 0）。不要重送付費請求來「再試一次」。', 5, redact(me.json));
+    throw new RetryStopError('閘道額度已用完（remaining_quota ≤ 0）。不會重送付費請求來「再試一次」。', { exitCode: 5, extra: redact(me.json) });
   }
+}
 
-  const state = loadState(ctx.stateFile);
-  const model = flags.model || me.json.scope?.model || me.json.model || state.model;
-  if (!model) fail('不知道該用哪個模型。請重新 enroll，或用 --model 指定註冊回傳的模型。', 5);
-  const prompt = (typeof flags.prompt === 'string' && flags.prompt) ? flags.prompt : 'Say hello in one short sentence.';
-  const idem = randomUUID();
-  const timeoutMs = Number(flags['timeout-ms'] || process.env.FLOP_INFER_TIMEOUT_MS || 120_000);
-  log(`即將發恰好一次推論。模型：${model}，max_tokens=64，Idempotency-Key 已寫入本機公開檔。`);
-  writePublicFile(join(ctx.dir, 'last-request-id.txt'), `${idem}\n`);
-  saveState(ctx.stateFile, { lastRequestId: idem, model });
-
-  const chat = await http('POST', `${ctx.net.apiUrl}/chat/completions`, {
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-      Authorization: `Bearer ${key}`,
-      'Idempotency-Key': idem,
-    },
-    body: {
-      model,
-      messages: [{ role: 'user', content: prompt }],
-      max_tokens: 64,
-    },
-    timeoutMs,
+async function lookupReceipt(ctx, key, idem) {
+  const rec = await http('GET', `${ctx.net.apiUrl}/keys/me/receipts/${encodeURIComponent(idem)}`, {
+    headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' },
+    timeoutMs: 20_000,
   });
-  writeSecretFile(join(ctx.dir, '.chat-response.json'), { status: chat.status, headers: chat.headers, body: chat.json || chat.text });
-  writePublicFile(join(ctx.dir, 'public-chat.json'), { status: chat.status, request_id: idem, body: redact(chat.json) || (chat.text || '').slice(0, 2000) });
-
-  if (!chat.ok) {
-    const d = describeHttpError(chat);
-    const why = explainKnownError(d.code, d.status);
-    fail(`推論請求失敗：${d.text}${why ? `\n${why}` : ''}\nrequest_id=${idem}。若這是 524／逾時，請先跑 status 查收據，不要立刻再送一次。`, 5, d.body);
-  }
-
-  const reply = chat.json?.choices?.[0]?.message?.content ?? chat.json?.choices?.[0]?.text ?? null;
-  if (reply) log(`模型回覆摘要：${String(reply).replace(/\s+/g, ' ').slice(0, 400)}`);
-  else log('回應沒有可顯示的文字內容（完整內容已寫入 public-chat.json，已去掉祕密欄位）。');
-  const receiptHint = chat.json?.x_flop_receipt || chat.json?.x_flop || null;
-  if (receiptHint) log(`回應附帶收據資訊：${JSON.stringify(redact(receiptHint)).slice(0, 500)}`);
-
-  log('開始輪詢收據（每 15 秒，最多 10 分鐘），直到 state=settled。');
-  const deadline = Date.now() + 10 * 60 * 1000;
-  let receipt = null;
-  let lastState = null;
-  while (Date.now() < deadline) {
-    const rec = await http('GET', `${ctx.net.apiUrl}/keys/me/receipts/${encodeURIComponent(idem)}`, {
+  if (rec.ok && rec.json) return rec.json;
+  if (rec.status === 404) {
+    const list = await http('GET', `${ctx.net.apiUrl}/keys/me/receipts`, {
       headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' },
       timeoutMs: 20_000,
     });
-    if (rec.ok && rec.json) {
-      receipt = rec.json;
-      lastState = receipt.state || receipt.status || receipt.settlementStatus;
+    const listCls = classifyHttp(list, { context: 'receipt' });
+    if (!list.ok && list.status !== 404 && shouldRetryKind(listCls.kind)) {
+      throw new RetryableError(`查收據列表暫時失敗：${describeHttpError(list).text}`, { retryAfterMs: listCls.retryAfterMs, extra: describeHttpError(list).body });
+    }
+    const rows = Array.isArray(list.json) ? list.json : (list.json?.receipts || list.json?.data || []);
+    return rows.find((r) => r.request_id === idem || r.requestId === idem || r.id === idem) || null;
+  }
+  const cls = classifyHttp(rec, { context: 'receipt' });
+  const d = describeHttpError(rec);
+  if (shouldRetryKind(cls.kind) || cls.kind === 'retry') {
+    throw new RetryableError(`查收據暫時失敗：${d.text}`, { retryAfterMs: cls.retryAfterMs, extra: d.body });
+  }
+  throw new RetryStopError(`查收據失敗：${d.text}`, { exitCode: 5, extra: d.body, code: d.code });
+}
+
+async function waitForInferenceOutcome(ctx, { key, idem, nonceBefore, info }) {
+  const started = Date.now();
+  const confirmMs = inferConfirmMs();
+  const pollMs = receiptPollMs();
+  log(`開始查詢收據 request_id=${idem}。已送出的請求不會在結果確認前重送。若收據尚在處理，會一直等到結算；若等候 ${Math.round(confirmMs / 1000)} 秒後仍無收據且 nonce 未變，才視為未被接受。`);
+
+  while (true) {
+    if (getAbortSignal().aborted) {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      err.aborted = true;
+      throw err;
+    }
+    const receipt = await withRetry('查詢推論收據', () => lookupReceipt(ctx, key, idem), retryOpts('on-retry'));
+    if (receipt) {
+      const lastState = receipt.state || receipt.status || receipt.settlementStatus;
       writePublicFile(join(ctx.dir, 'public-receipt.json'), redact(receipt));
       log(`收據狀態：${lastState || '未知'}`);
-      if (String(lastState).toLowerCase() === 'settled') break;
-    } else if (rec.status === 404) {
-      const list = await http('GET', `${ctx.net.apiUrl}/keys/me/receipts`, {
-        headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' },
-        timeoutMs: 20_000,
-      });
-      const rows = Array.isArray(list.json) ? list.json : (list.json?.receipts || list.json?.data || []);
-      const found = rows.find((r) => r.request_id === idem || r.requestId === idem || r.id === idem);
-      if (found) {
-        receipt = found;
-        lastState = found.state || found.status || found.settlementStatus;
-        writePublicFile(join(ctx.dir, 'public-receipt.json'), redact(found));
-        log(`收據狀態（列表）：${lastState || '未知'}`);
-        if (String(lastState).toLowerCase() === 'settled') break;
-      } else {
-        log('收據尚不存在，繼續等候。');
+      const st = String(lastState || '').toLowerCase();
+      if (st === 'settled') {
+        const txHash = pickTxHash(receipt);
+        saveState(ctx.stateFile, { lastRequestId: idem, lastInferenceStatus: 'settled', lastReceiptState: lastState, lastSettlementTx: txHash || loadState(ctx.stateFile).lastSettlementTx || null });
+        return { kind: 'settled', receipt, lastState, txHash };
       }
+      if (['failed', 'rejected', 'error', 'cancelled', 'canceled'].includes(st)) {
+        saveState(ctx.stateFile, { lastRequestId: idem, lastInferenceStatus: 'terminal-failed', lastReceiptState: lastState });
+        return { kind: 'terminal-failed', receipt, lastState, txHash: pickTxHash(receipt) };
+      }
+      log('收據尚在處理，繼續等候結算，不會重送推論。');
     } else {
-      log(`查收據暫時失敗：${describeHttpError(rec).text}`);
+      log('收據尚不存在，先核對鏈上 nonce，不會重送推論。');
+      const acc = await explorerAccount(ctx.net, info.address);
+      const cls = classifyHttp(acc, { context: 'explorer' });
+      if (acc.ok && acc.json) {
+        const nonce = acc.json.nonce;
+        log(`目前 nonce=${nonce}${nonceBefore != null ? `（送出前為 ${nonceBefore}）` : ''}，餘額 ${flopFromRaw(acc.json.balance ?? acc.json.free)} FLOP`);
+        const nonceUnchanged = nonceBefore == null || nonce == null || Number(nonce) === Number(nonceBefore);
+        const txHash = loadState(ctx.stateFile).lastSettlementTx || null;
+        if (!nonceUnchanged) {
+          log('鏈上 nonce 已改變，可能已有交易入帳。繼續等收據，不會重送。');
+        } else if (Date.now() - started >= confirmMs && !txHash) {
+          log(`已等候 ${Math.round((Date.now() - started) / 1000)} 秒，仍無收據、nonce 未變、也沒有結算交易，視為請求未被接受。`);
+          saveState(ctx.stateFile, { lastRequestId: idem, lastInferenceStatus: 'not_accepted', lastReceiptState: null });
+          return { kind: 'not_accepted', receipt: null, lastState: null, txHash: null, nonce };
+        }
+      } else if (shouldRetryKind(cls.kind)) {
+        log(`讀取帳戶暫時失敗：${describeHttpError(acc).text}，稍後再查，不會重送。`);
+      }
     }
-    if (Date.now() + 15000 < deadline) await sleep(15000);
-    else break;
+    await sleepWithAbort(pollMs, getAbortSignal());
   }
+}
 
+async function finishInfer(ctx, info, key, { idem, lastState, receipt, txHash, receiptHint }) {
   const me2 = await http('GET', `${ctx.net.apiUrl}/keys/me`, {
     headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' },
     timeoutMs: 20_000,
   });
   if (me2.ok && me2.json) log(`推論後 remaining_quota：${me2.json.remaining_quota}`);
 
-  const txHash = pickTxHash(receipt) || pickTxHash(receiptHint);
-  if (txHash) {
-    await printTxUrls(ctx.net, txHash);
-    saveState(ctx.stateFile, { lastRequestId: idem, lastSettlementTx: txHash, lastReceiptState: lastState });
-  } else if (String(lastState).toLowerCase() === 'settled') {
+  const hash = txHash || pickTxHash(receipt) || pickTxHash(receiptHint);
+  if (hash) {
+    await printTxUrls(ctx.net, hash);
+    saveState(ctx.stateFile, { lastRequestId: idem, lastSettlementTx: hash, lastReceiptState: lastState, lastInferenceStatus: lastState && String(lastState).toLowerCase() === 'settled' ? 'settled' : loadState(ctx.stateFile).lastInferenceStatus });
+  } else if (String(lastState || '').toLowerCase() === 'settled') {
     log('收據已是 settled，但回傳裡沒有交易哈希。請用 status 再查，或到帳戶頁核對是否出現新交易。');
     log(`帳戶頁：${explorerAccountUrl(ctx.net, info.address)}`);
-  } else {
-    log(`在 10 分鐘內尚未等到 settled（目前：${lastState || '未知'}）。可用 status 繼續查同一個 request_id，不要自行再發一輪推論。`);
   }
   const acc = await explorerAccount(ctx.net, info.address);
   if (acc.ok && acc.json) log(`目前錢包餘額：${flopFromRaw(acc.json.balance ?? acc.json.free)} FLOP`);
-  return { requestId: idem, state: lastState, reply, txHash };
+  return { requestId: idem, state: lastState, txHash: hash, receipt };
+}
+
+async function cmdInfer(ctx, flags) {
+  const info = requireWallet(ctx);
+  const key = readGatewayKey(ctx);
+  if (!key) fail('還沒有閘道憑證。請先成功執行 enroll。', 5);
+
+  const timeoutMs = Number(flags['timeout-ms'] || process.env.FLOP_INFER_TIMEOUT_MS || 120_000);
+  const prompt = (typeof flags.prompt === 'string' && flags.prompt) ? flags.prompt : 'Say hello in one short sentence.';
+
+  let state = loadState(ctx.stateFile);
+  let idem = null;
+
+  if (isPendingInference(state)) {
+    idem = state.lastRequestId;
+    log(`發現尚未確認結果的推論 request_id=${idem}（狀態：${state.lastInferenceStatus || '未知'}），先查收據與鏈上紀錄，不會先重送。`);
+    await waitForHealth(ctx.net, '查詢先前推論結果');
+    const outcome = await waitForInferenceOutcome(ctx, { key, idem, nonceBefore: state.lastInferenceNonce, info });
+    if (outcome.kind === 'settled') {
+      log('先前那一次推論已結算，這次不再另發新的付費請求。');
+      return finishInfer(ctx, info, key, { idem, ...outcome });
+    }
+    if (outcome.kind === 'terminal-failed') {
+      throw new RetryStopError('收據顯示此次推論已結束且失敗，不會重送以免重複扣款。請用 status 查詳情。', { exitCode: 5, extra: redact(outcome.receipt) });
+    }
+    log('已確認前一次請求未被接受。將用同一個 Idempotency-Key 再送一次，避免重複扣款。');
+  } else if (state.lastRequestId && String(state.lastInferenceStatus || state.lastReceiptState || '').toLowerCase() === 'settled') {
+    idem = randomUUID();
+  } else {
+    idem = randomUUID();
+  }
+
+  if (!idem) idem = randomUUID();
+
+  while (true) {
+    await waitForHealth(ctx.net, '發推論');
+    const me = await fetchKeysMe(ctx, key);
+    assertQuotaUsable(me);
+
+    state = loadState(ctx.stateFile);
+    const model = flags.model || me.json.scope?.model || me.json.model || state.model;
+    if (!model) throw new RetryStopError('不知道該用哪個模型。請重新 enroll，或用 --model 指定註冊回傳的模型。', { exitCode: 5 });
+
+    log(`即將發恰好一次推論。模型：${model}，max_tokens=64，Idempotency-Key 已寫入本機公開檔。同一個未確認的請求只會用同一把 key，不會另開新的付款。`);
+    writePublicFile(join(ctx.dir, 'last-request-id.txt'), `${idem}\n`);
+
+    const accBefore = await explorerAccount(ctx.net, info.address);
+    const nonceBefore = accBefore.ok && accBefore.json ? accBefore.json.nonce : (state.lastInferenceNonce ?? null);
+    if (accBefore.ok && accBefore.json) log(`送出前 nonce=${nonceBefore}，餘額 ${flopFromRaw(accBefore.json.balance ?? accBefore.json.free)} FLOP`);
+    saveState(ctx.stateFile, { lastRequestId: idem, lastInferenceStatus: 'sending', lastInferenceNonce: nonceBefore, lastInferenceAt: nowTaipei(), model });
+
+    const chat = await http('POST', `${ctx.net.apiUrl}/chat/completions`, {
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${key}`,
+        'Idempotency-Key': idem,
+      },
+      body: {
+        model,
+        messages: [{ role: 'user', content: prompt }],
+        max_tokens: 64,
+      },
+      timeoutMs,
+    });
+    writeSecretFile(join(ctx.dir, '.chat-response.json'), { status: chat.status, headers: chat.headers, body: chat.json || chat.text });
+    writePublicFile(join(ctx.dir, 'public-chat.json'), { status: chat.status, request_id: idem, body: redact(chat.json) || (chat.text || '').slice(0, 2000) });
+
+    const cls = classifyHttp(chat, { context: 'infer' });
+    let receiptHint = null;
+    if (chat.ok) {
+      saveState(ctx.stateFile, { lastRequestId: idem, lastInferenceStatus: 'sent' });
+      const reply = chat.json?.choices?.[0]?.message?.content ?? chat.json?.choices?.[0]?.text ?? null;
+      if (reply) log(`模型回覆摘要：${String(reply).replace(/\s+/g, ' ').slice(0, 400)}`);
+      else log('回應沒有可顯示的文字內容（完整內容已寫入 public-chat.json，已去掉祕密欄位）。');
+      receiptHint = chat.json?.x_flop_receipt || chat.json?.x_flop || null;
+      if (receiptHint) log(`回應附帶收據資訊：${JSON.stringify(redact(receiptHint)).slice(0, 500)}`);
+    } else if (cls.kind === 'permanent' || cls.kind === 'stop') {
+      saveState(ctx.stateFile, { lastRequestId: idem, lastInferenceStatus: 'not_accepted' });
+      const d = describeHttpError(chat);
+      const why = explainKnownError(d.code, d.status);
+      throw new RetryStopError(`推論請求被拒絕：${d.text}${why ? `\n${why}` : ''}\nrequest_id=${idem}。此為確定錯誤，不會重送。`, { exitCode: 5, extra: d.body, code: d.code });
+    } else {
+      saveState(ctx.stateFile, { lastRequestId: idem, lastInferenceStatus: 'unknown' });
+      const d = describeHttpError(chat);
+      log(`推論請求沒有成功回應（${d.text}）。先查收據與鏈上紀錄，不會立即重送。`);
+    }
+
+    const outcome = await waitForInferenceOutcome(ctx, { key, idem, nonceBefore, info });
+    if (outcome.kind === 'settled') {
+      return finishInfer(ctx, info, key, { idem, receiptHint, ...outcome });
+    }
+    if (outcome.kind === 'terminal-failed') {
+      throw new RetryStopError('收據顯示此次推論已結束且失敗，不會重送以免重複扣款。請用 status 查詳情。', { exitCode: 5, extra: redact(outcome.receipt) });
+    }
+    log('已確認此次請求未被接受（無收據、鏈上 nonce 未變、無結算交易）。將用同一個 Idempotency-Key 再送一次。');
+  }
 }
 
 async function cmdAll(ctx, flags) {
-  log('開始完整流程（同一個目錄、同一個錢包）。任一步失敗就會停止。');
+  log('開始完整流程（同一個目錄、同一個錢包）。暫時失敗會自動重試；確定無法進行的錯誤才會停止。推論在收據未確認前不會重送。');
   if (existsSync(ctx.keystore)) {
     log('發現既有 keystore，將重用，不會建立新錢包。');
     await cmdWallet(ctx, 'show');
@@ -973,6 +1232,10 @@ async function main() {
     console.log(usage());
     process.exit(parsed._.length === 0 ? 1 : 0);
   }
+  abortController = installSignalHandlers({
+    log: (msg) => log(msg),
+    controller: abortController,
+  });
   const cmd = parsed._[0];
   const sub = parsed._[1];
   const net = loadNetwork(parsed.flags.network);
@@ -980,6 +1243,7 @@ async function main() {
   ctx.net = net;
 
   log(`FLOP agent｜網路=${net.network}｜目錄=${ctx.dir}`);
+  if (['fund', 'enroll', 'infer', 'all'].includes(cmd)) logRetrySettings();
 
   switch (cmd) {
     case 'wallet':
@@ -1006,5 +1270,9 @@ async function main() {
 }
 
 main().catch((err) => {
-  fail(err?.message || String(err), 1);
+  if (isAbortError(err)) {
+    log('已中止。');
+    process.exit(130);
+  }
+  fail(err?.message || String(err), err?.exitCode || 1, err?.extra);
 });
