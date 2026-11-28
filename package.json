@@ -1,9 +1,9 @@
 {
   "name": "flop-agent",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
-  "description": "FLOP Devnet/Testnet agent helper: wallet, faucet, gateway enrollment, one inference, settlement status",
+  "description": "FLOP Devnet/Testnet agent helper: wallet, faucet (signed testnet claim), gateway enrollment, one inference, settlement status",
   "bin": {
     "flop-agent": "./flop-agent.mjs"
   },
@@ -16,7 +16,7 @@
     "test": "node --check flop-agent.mjs && node --check retry.mjs && node retry.test.mjs"
   },
   "dependencies": {
-    "@flop-labs/cli": "^0.7.2",
+    "@flop-labs/cli": "^0.10.3",
     "@polkadot/keyring": "^13.5.6",
     "@polkadot/util": "^13.5.6",
     "@polkadot/util-crypto": "^13.5.6"

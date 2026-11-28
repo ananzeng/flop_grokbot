@@ -4,7 +4,7 @@
 
 這個腳本**不是挖礦程式**。官方可跑的礦工路徑目前是 Linux + NVIDIA + Docker + `miner-vllm-toploc`，[Mac mini M4 不能當官方礦工](https://docs.flop.network/docs/run-miner)。本腳本只做代理端的領幣、註冊與推論。
 
-目前內建的是官方 **Devnet** 端點。測試網網址**不會寫死、也不會猜測**；等官方公布後，請從文件自行填入環境變數。
+內建官方 **Devnet** 與 **Testnet** 端點（來源見下方「測試網」一節），用 `--network devnet|testnet` 切換，預設 devnet。Mainnet 尚未發行，網址不會猜測。
 
 ## 前置需求
 
@@ -12,7 +12,7 @@
 - 能連到官方端點：`https://faucet.flop.network`、`https://api.flop.network`、`https://rpc.devnet.flop.network`、`https://explorer.devnet.flop.network`
 - 不需要 NVIDIA GPU，也不需要瀏覽器登入或驗證碼（匿名 25 FLOP 這條是 HTTP API）
 
-建議版本：腳本依賴 `@flop-labs/cli` **0.7.2 或更新**。較舊的 0.5.0 無法對應後來的 Devnet runtime。
+建議版本：腳本依賴 `@flop-labs/cli` **0.10.3 或更新**（官方要求測試網至少 0.8.3；0.10.x 才有測試網簽名領水與目前 runtime 1014040）。較舊的版本無法對應後來的 runtime。
 
 ## 安裝
 
@@ -53,6 +53,33 @@ cd ~/flop-agent
 npm install
 chmod +x flop_agent.sh flop-agent.mjs
 ```
+
+## 測試網（Testnet，2026-11-28 更新）
+
+測試網端點全部取自官方文件（[Testnet 說明](https://docs.flop.network/docs/network-testnet)、[官方連結](https://docs.flop.network/docs/official-links)、[llms.txt](https://flop.network/llms.txt)），腳本內建：
+
+| 項目 | 網址 |
+| --- | --- |
+| 鏈 ID / RPC | `flop_testnet`、`https://testnet.flop.network`（WebSocket：`wss://testnet.flop.network`） |
+| 創世區塊雜湊 | `0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800` |
+| 水龍頭 | `https://faucet.flop.network`（簽名領取 `POST /v1/testnet/agent-claims`） |
+| 推論閘道 | `https://gateway.testnet.flop.network` |
+| 瀏覽器 | `https://testnet.flopscan.io` |
+
+用法：
+
+```bash
+./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet wallet create   # 或重用既有 keystore
+./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet fund            # 簽名領 10 FLOP
+./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet status
+```
+
+重點：
+
+- **領水**：測試網每個錢包每滾動 24 小時 10 FLOP，由 CLI（0.10.x）本機簽名後送出。全站每日額度很搶手，常回 429 `daily_cap`（沒有扣款），腳本會依伺服器的 retry-after 等候，最多 `FAUCET_MAX_ATTEMPTS`（預設 6）次，不會密集重試。CLI 逾時時結果不明：腳本會保留 nonce，之後用**同一個 nonce** 對帳，水龍頭保證同一 nonce 不會付兩次。
+- **推論目前做不到**：截至 2026-11-28，測試網閘道沒有開放錢包註冊（`/v1/enroll/wallet/challenge` 回 404），未帶 API key 的請求回 402 `payment_required`（"Direct public payment-proof settlement is not enabled. Use a funded FLOP API key."）。因此 `enroll`／`infer` 在測試網會停下並說明原因。官方 CLI 的 `flop agent credential` 會**另外建立並領水第二個錢包**，所以本腳本不使用它。
+- **是否計分**：測試網目前是「未計分開放期」。官方說憑證（voucher）從未來某次升級公告的最終確認區塊才開始算，之前的活動不計分也不補算；領到的測試 FLOP 沒有價值、也不算空投額度。
+- Devnet 的活動不會帶到測試網，測試網也可能重置。
 
 ## 錢包目錄
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * FLOP agent helper — wallet, faucet, gateway enrollment, one inference, status.
- * Secrets are never printed. Official Devnet endpoints only; testnet URLs must
- * be supplied from official docs via environment variables.
+ * Secrets are never printed. Official Devnet and Testnet endpoints are built in
+ * (both from official docs); mainnet URLs must come from environment variables.
  */
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -70,6 +70,24 @@ const DEVNET = {
   explorerAccountPath: '/account',
   ss58Format: 42,
   source: 'official docs / flop.network/llms.txt',
+};
+
+// Official Testnet endpoints (docs.flop.network/docs/network-testnet, official-links,
+// flop.network/llms.txt, faucet /chain, gateway /health). Genesis is pinned: the RPC must
+// report it for block 0 before anything is signed.
+const TESTNET = {
+  network: 'testnet',
+  apiUrl: 'https://gateway.testnet.flop.network/v1',
+  healthUrl: 'https://gateway.testnet.flop.network/health',
+  faucetUrl: 'https://faucet.flop.network',
+  rpcHttp: 'https://testnet.flop.network',
+  explorerUrl: 'https://testnet.flopscan.io',
+  explorerTxPath: '/transactions',
+  explorerBlockPath: '/blocks',
+  explorerAccountPath: '/account',
+  ss58Format: 42,
+  genesisHash: '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800',
+  source: 'official docs / flop.network/llms.txt (Testnet)',
 };
 
 function nowTaipei(input) {
@@ -183,7 +201,7 @@ function usage() {
 指令：
   wallet create    在目錄內新建一個 sr25519（SS58 前綴 42）錢包。若已有 keystore 會拒絕另建。
   wallet           顯示現有錢包公開地址（不建立新的）。
-  fund             向官方匿名水龍頭申請 25 FLOP（餘額已滿 1 FLOP 或已領過則跳過，避免 24 小時冷卻）。
+  fund             devnet：向官方匿名水龍頭申請 25 FLOP；testnet：簽名領 10 FLOP（餘額已滿 1 FLOP 或已領過則跳過，避免 24 小時冷卻）。
   enroll           先等到閘道 /health 通過，再簽 challenge 並註冊。已有可用憑證則跳過。不會發推論。
   infer            用已註冊的閘道額度發恰好一次短推論，並等待收據結算。已送出但結果不明時，先查收據，不會盲目重送。
   status           顯示餘額、閘道健康、額度（若已註冊）與最近收據。
@@ -192,7 +210,7 @@ function usage() {
 
 常用選項：
   --dir <路徑>         錢包與密鑰目錄（也可用環境變數 FLOP_DIR）
-  --network <名稱>     預設 devnet。testnet 必須另外提供官方網址，腳本不會猜。
+  --network <名稱>     預設 devnet；testnet 已內建官方端點（見 README）。mainnet 尚未發行。
   --keystore <路徑>    既有加密 keystore（預設為目錄內 wallet.keystore.json）
   --prompt <文字>      infer 的提示，預設為一句簡短問候
   --timeout-ms <毫秒>  HTTP 逾時，預設 30000；推論請求預設 120000
@@ -224,7 +242,20 @@ function loadNetwork(name) {
       explorerAccountPath: process.env.FLOP_EXPLORER_ACCOUNT_PATH || DEVNET.explorerAccountPath,
     };
   }
-  if (network === 'testnet' || network === 'mainnet') {
+  if (network === 'testnet') {
+    return {
+      ...TESTNET,
+      apiUrl: process.env.FLOP_API_URL || TESTNET.apiUrl,
+      healthUrl: process.env.FLOP_HEALTH_URL || TESTNET.healthUrl,
+      faucetUrl: process.env.FLOP_FAUCET_URL || TESTNET.faucetUrl,
+      rpcHttp: process.env.FLOP_RPC_HTTP || TESTNET.rpcHttp,
+      explorerUrl: (process.env.FLOP_EXPLORER_URL || TESTNET.explorerUrl).replace(/\/$/, ''),
+      explorerTxPath: process.env.FLOP_EXPLORER_TX_PATH || TESTNET.explorerTxPath,
+      explorerBlockPath: process.env.FLOP_EXPLORER_BLOCK_PATH || TESTNET.explorerBlockPath,
+      explorerAccountPath: process.env.FLOP_EXPLORER_ACCOUNT_PATH || TESTNET.explorerAccountPath,
+    };
+  }
+  if (network === 'mainnet') {
     const apiUrl = process.env.FLOP_API_URL;
     const faucetUrl = process.env.FLOP_FAUCET_URL;
     const rpcHttp = process.env.FLOP_RPC_HTTP;
@@ -726,7 +757,73 @@ async function cmdStatus(ctx, { quietHealth = false } = {}) {
   return { info, health, balanceFlop };
 }
 
+// Testnet: the official faucet takes a signed agent claim (10 FLOP per wallet per rolling
+// 24 h). The CLI (>= 0.10.0) signs and sends it. A claim is repeated with the SAME nonce only
+// to reconcile it (the faucet never pays twice for one nonce); a new nonce is used only after
+// the previous claim reached a final result. 429 daily_cap responses are not a payment, so we
+// wait the server's retry_after and try again a bounded number of times (FAUCET_MAX_ATTEMPTS).
+async function cmdFundTestnet(ctx) {
+  const info = requireWallet(ctx);
+  log(`準備為 ${info.address} 向測試網水龍頭領 10 FLOP（簽名領取，每個錢包每 24 小時一次）。`);
+  log(`帳戶頁：${explorerAccountUrl(ctx.net, info.address)}`);
+
+  const acc = await explorerAccount(ctx.net, info.address);
+  if (acc.ok && acc.json) {
+    const raw = flopFromRaw(acc.json.balance ?? acc.json.free);
+    log(`領取前餘額：${raw} FLOP`);
+    if (Number(raw) >= 1) {
+      log('餘額已達 1 FLOP，不再向水龍頭申請，以免占用 24 小時額度。');
+      const st = loadState(ctx.stateFile);
+      return { skipped: true, balance: Number(raw), address: info.address, txHash: st.lastFaucetTx || null };
+    }
+  }
+
+  const password = readPassword(ctx);
+  const maxAttempts = Math.max(1, Number(process.env.FAUCET_MAX_ATTEMPTS || 6));
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const state = loadState(ctx.stateFile);
+    const nonce = state.pendingFaucetNonce || String(Date.now());
+    saveState(ctx.stateFile, { address: info.address, pendingFaucetNonce: nonce });
+    log(`第 ${attempt}/${maxAttempts} 次送出領取（nonce ${nonce}）…`);
+    const res = runFlop([
+      '--offline', '--network', 'testnet', '--keystore', ctx.keystore, '--password-env', 'FLOP_KEY_PASSWORD',
+      '--json', 'faucet', 'request', '--nonce', nonce,
+    ], { env: { FLOP_KEY_PASSWORD: password } });
+    // The CLI prints its JSON result on stdout for success and on stderr for failures.
+    let j = null;
+    for (const chunk of [res.stdout || '', res.stderr || '']) {
+      const i = chunk.indexOf('{');
+      const k = chunk.lastIndexOf('}');
+      if (i < 0 || k <= i) continue;
+      try { j = JSON.parse(chunk.slice(i, k + 1)); break; } catch {}
+    }
+    if (!j) {
+      throw new RetryStopError(`無法解析水龍頭回覆（CLI 結束碼 ${res.status}）。為避免重複領取，請稍後用同一個 nonce ${nonce} 對帳。`, { exitCode: 6 });
+    }
+    const txHash = j.txHash || j.tx_hash || j.transaction?.hash || null;
+    if (j.ok !== false && (txHash || j.ok === true)) {
+      log(`水龍頭回覆：status=${j.status ?? j.state ?? 'ok'}${j.amount != null ? `，amount=${j.amount}` : ''}`);
+      saveState(ctx.stateFile, { address: info.address, lastFaucetTx: txHash, pendingFaucetNonce: null, lastFaucetNonce: nonce });
+      writePublicFile(join(ctx.dir, 'public-faucet.json'), redact(j));
+      await confirmFaucet(ctx, info, txHash);
+      return { skipped: false, txHash, address: info.address };
+    }
+    const reason = j.reason || j.code || 'unknown';
+    if (reason === 'daily_cap' || j.status === 429) {
+      // Rate limited: no payment was made. The claim is final, so use a fresh nonce next time.
+      saveState(ctx.stateFile, { pendingFaucetNonce: null });
+      const waitS = Math.max(5, Number(j.retry_after_seconds || 70)) + 5;
+      log(`水龍頭全站每日額度暫時滿了（${reason}），沒有扣款。${attempt < maxAttempts ? `等 ${waitS} 秒再試（不會密集重試）。` : '已達重試上限。'}`);
+      if (attempt < maxAttempts) { await sleepWithAbort(waitS * 1000, getAbortSignal()); continue; }
+      throw new RetryStopError('水龍頭額度仍滿，已停止。請稍後再用同一個錢包執行 fund，不要改開新錢包。', { exitCode: 6, extra: redact(j) });
+    }
+    // Any other outcome: keep the nonce so a retry reconciles instead of paying twice.
+    throw new RetryStopError(`水龍頭回覆：${j.message || reason}。已保留 nonce ${nonce}，下次執行會用同一個 nonce 對帳，不會重複領。`, { exitCode: 6, extra: redact(j) });
+  }
+}
+
 async function cmdFund(ctx) {
+  if (ctx.net.network === 'testnet') return cmdFundTestnet(ctx);
   const info = requireWallet(ctx);
   log(`準備為 ${info.address} 申請測試 FLOP。`);
   log(`帳戶頁：${explorerAccountUrl(ctx.net, info.address)}`);
@@ -891,6 +988,14 @@ async function cmdEnroll(ctx) {
     const challenge = await http('GET', `${ctx.net.apiUrl}/enroll/wallet/challenge?address=${encodeURIComponent(info.address)}`, { timeoutMs: 30_000 });
     writeSecretFile(join(ctx.dir, '.enroll-challenge.json'), { status: challenge.status, body: challenge.json || challenge.text });
     const chCls = classifyHttp(challenge, { context: 'challenge' });
+    if (ctx.net.network === 'testnet' && challenge.status === 404) {
+      throw new RetryStopError(
+        '測試網閘道目前沒有開放錢包註冊（enroll/wallet/challenge 回 404），所以無法取得閘道 API key；' +
+          '未帶 key 的推論請求只會得到 402 payment_required（"Direct public payment-proof settlement is not enabled. Use a funded FLOP API key."）。' +
+          '這不是腳本問題，等官方開放後再執行 enroll。請不要改用 `flop agent credential`，它會另外建立並領水第二個錢包。',
+        { exitCode: 3, code: 'testnet_enroll_closed' },
+      );
+    }
     if (!challenge.ok || !challenge.json?.message) {
       const d = describeHttpError(challenge);
       if (shouldRetryKind(chCls.kind) || chCls.kind === 'retry') {
