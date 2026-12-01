@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 /**
  * FLOP agent helper — wallet, faucet, gateway enrollment, one inference, status.
- * Secrets are never printed. Official Devnet and Testnet endpoints are built in
- * (both from official docs); mainnet URLs must come from environment variables.
+ * Testnet can also run one wallet-direct paid inference (session run --via force)
+ * when the gateway has no wallet enrollment. Secrets are never printed.
+ * Official Devnet and Testnet endpoints are built in (both from official docs);
+ * mainnet URLs must come from environment variables.
  */
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -25,6 +27,24 @@ import {
   classifyReceiptState,
   computeBackoffMs,
 } from './retry.mjs';
+import {
+  TESTNET_DIRECT_MINER,
+  DEFAULT_RPC_REQUEST_TIMEOUT_MS,
+  SESSION_INTENT_FILE,
+  SESSION_VERIFIED_FILE,
+  publicIntentSummary,
+  recoveryForChannelState,
+  loadRpcHealthConfig,
+  waitForRpcHealth,
+  installProcessGuards,
+  createDurableApi,
+  hexChannelId,
+  runDurableDirectSession,
+  expireForceOpen,
+  timeoutChannel,
+  readSecretJson,
+  snapshotChannel,
+} from './durable-session.mjs';
 
 const require = createRequire(import.meta.url);
 const ROOT = dirname(fileURLToPath(import.meta.url));
@@ -81,6 +101,7 @@ const TESTNET = {
   healthUrl: 'https://gateway.testnet.flop.network/health',
   faucetUrl: 'https://faucet.flop.network',
   rpcHttp: 'https://testnet.flop.network',
+  rpcWs: 'wss://testnet.flop.network',
   explorerUrl: 'https://testnet.flopscan.io',
   explorerTxPath: '/transactions',
   explorerBlockPath: '/blocks',
@@ -203,17 +224,28 @@ function usage() {
   wallet           顯示現有錢包公開地址（不建立新的）。
   fund             devnet：向官方匿名水龍頭申請 25 FLOP；testnet：簽名領 10 FLOP（餘額已滿 1 FLOP 或已領過則跳過，避免 24 小時冷卻）。
   enroll           先等到閘道 /health 通過，再簽 challenge 並註冊。已有可用憑證則跳過。不會發推論。
-  infer            用已註冊的閘道額度發恰好一次短推論，並等待收據結算。已送出但結果不明時，先查收據，不會盲目重送。
-  status           顯示餘額、閘道健康、額度（若已註冊）與最近收據。
-  all              依序：重用或建立錢包 → 領水 → 註冊 → 一次推論 → 狀態。暫時失敗會自動重試；確定無法進行才停止。
+  infer            用已註冊的閘道額度發恰好一次短推論，並等待收據結算。已送出但結果不明時，先查收據，不會盲目重送。加 --via force 則改走錢包直連（同 session run）。
+  session run      對獨立礦工做恰好一次錢包直連付費推理（via=force）。先做 RPC 健康檢查，通過後才開通道；forceOpen 只送一次。
+  session expire   若通道停在 PendingAck（礦工未 ack），送一次 expireForceOpen 取回押金。
+  session timeout  若通道已 Open 且超過 max-duration，送一次 timeout 取回押金。
+  status           顯示餘額、閘道健康、額度（若已註冊）、直連 session 與 voucher。
+  all              依序：重用或建立錢包 → 領水 →（devnet：註冊與閘道推論；testnet 無閘道憑證時改為 session run）→ 狀態。暫時失敗會自動重試；直連 forceOpen 不會重試。
   help             顯示這段說明。
 
 常用選項：
   --dir <路徑>         錢包與密鑰目錄（也可用環境變數 FLOP_DIR）
   --network <名稱>     預設 devnet；testnet 已內建官方端點（見 README）。mainnet 尚未發行。
   --keystore <路徑>    既有加密 keystore（預設為目錄內 wallet.keystore.json）
-  --prompt <文字>      infer 的提示，預設為一句簡短問候
-  --timeout-ms <毫秒>  HTTP 逾時，預設 30000；推論請求預設 120000
+  --prompt <文字>      infer／session run 的提示
+  --timeout-ms <毫秒>  HTTP 逾時，預設 30000；閘道推論請求預設 120000
+  --via force          session run／infer 走錢包直連 force-open（測試網目前可用的路徑）
+  --miner <SS58>       直連礦工地址（測試網預設為已驗證的 tensormesh 礦工）
+  --endpoint <URL>     礦工推論端點
+  --model <slug>       推論模型；直連時測試網預設 qwen/qwen3-8b
+  --max-flop <數量>    直連押金上限，測試網預設 0.9
+  --max-tokens <n>     直連輸出 token 上限，預設 600
+  --max-duration <秒>  直連通道最長時間，預設 1200
+  --channel <0x…>      session expire／timeout 要處理的 channel id（預設用本機上次留下的）
 
 重試（預設會一直重試暫時失敗，直到成功或 Ctrl-C）：
   RETRY_MAX=0          最多重試次數，0 或不設表示不限次數
@@ -236,6 +268,7 @@ function loadNetwork(name) {
       healthUrl: process.env.FLOP_HEALTH_URL || DEVNET.healthUrl,
       faucetUrl: process.env.FLOP_FAUCET_URL || DEVNET.faucetUrl,
       rpcHttp: process.env.FLOP_RPC_HTTP || DEVNET.rpcHttp,
+      rpcWs: process.env.FLOP_RPC_WS || DEVNET.rpcWs || null,
       explorerUrl: (process.env.FLOP_EXPLORER_URL || DEVNET.explorerUrl).replace(/\/$/, ''),
       explorerTxPath: process.env.FLOP_EXPLORER_TX_PATH || DEVNET.explorerTxPath,
       explorerBlockPath: process.env.FLOP_EXPLORER_BLOCK_PATH || DEVNET.explorerBlockPath,
@@ -249,6 +282,7 @@ function loadNetwork(name) {
       healthUrl: process.env.FLOP_HEALTH_URL || TESTNET.healthUrl,
       faucetUrl: process.env.FLOP_FAUCET_URL || TESTNET.faucetUrl,
       rpcHttp: process.env.FLOP_RPC_HTTP || TESTNET.rpcHttp,
+      rpcWs: process.env.FLOP_RPC_WS || TESTNET.rpcWs,
       explorerUrl: (process.env.FLOP_EXPLORER_URL || TESTNET.explorerUrl).replace(/\/$/, ''),
       explorerTxPath: process.env.FLOP_EXPLORER_TX_PATH || TESTNET.explorerTxPath,
       explorerBlockPath: process.env.FLOP_EXPLORER_BLOCK_PATH || TESTNET.explorerBlockPath,
@@ -282,6 +316,7 @@ function loadNetwork(name) {
       healthUrl: process.env.FLOP_HEALTH_URL || `${apiUrl.replace(/\/v1\/?$/, '')}/health`,
       faucetUrl,
       rpcHttp,
+      rpcWs: process.env.FLOP_RPC_WS || null,
       explorerUrl: explorerUrl.replace(/\/$/, ''),
       explorerTxPath: process.env.FLOP_EXPLORER_TX_PATH || '/transactions',
       explorerBlockPath: process.env.FLOP_EXPLORER_BLOCK_PATH || '/blocks',
@@ -647,6 +682,27 @@ async function cmdWallet(ctx, sub) {
   return info;
 }
 
+
+function sessionPaths(ctx) {
+  return {
+    intent: join(ctx.dir, SESSION_INTENT_FILE),
+    verified: join(ctx.dir, SESSION_VERIFIED_FILE),
+  };
+}
+
+async function fetchVouchers(net, addr) {
+  return http('GET', `${net.explorerUrl}/api/accounts/${addr}/vouchers`, { timeoutMs: 20_000 });
+}
+
+function summarizeVouchers(json) {
+  if (json == null) return { count: 0, list: [] };
+  const list = Array.isArray(json) ? json
+    : Array.isArray(json.data) ? json.data
+    : Array.isArray(json.vouchers) ? json.vouchers
+    : [json];
+  return { count: list.length, list };
+}
+
 async function cmdStatus(ctx, { quietHealth = false } = {}) {
   const info = inspectKeystore(ctx);
   if (!info) {
@@ -752,7 +808,22 @@ async function cmdStatus(ctx, { quietHealth = false } = {}) {
       }
     }
   } else if (!quietHealth) {
-    log('此目錄還沒有閘道憑證，尚未完成 enroll。');
+    log('此目錄還沒有閘道憑證，尚未完成 enroll。測試網可改用 session run 做錢包直連付費推理。');
+  }
+
+  if (state.lastSessionChannelId || state.lastSessionSettleTx || state.lastSessionStatus) {
+    log(`最近一次錢包直連 session：狀態 ${state.lastSessionStatus || '未知'}`);
+    if (state.lastSessionChannelId) log(`  channel：${state.lastSessionChannelId}`);
+    if (state.lastSessionMiner) log(`  礦工：${state.lastSessionMiner}`);
+    if (state.lastSessionSettleTx) await printTxUrls(ctx.net, state.lastSessionSettleTx);
+  }
+
+  const vouchers = await fetchVouchers(ctx.net, info.address);
+  if (vouchers.ok) {
+    const sum = summarizeVouchers(vouchers.json);
+    log(`voucher API：${sum.count} 張（${ctx.net.explorerUrl}/api/accounts/${info.address}/vouchers）`);
+  } else if (vouchers.status && vouchers.status !== 404) {
+    log(`查詢 voucher 失敗：${describeHttpError(vouchers).text}`);
   }
   return { info, health, balanceFlop };
 }
@@ -1352,6 +1423,191 @@ async function cmdInfer(ctx, flags) {
   }
 }
 
+
+function resolveDirectMiner(ctx, flags) {
+  const defaults = ctx.net.network === 'testnet' ? TESTNET_DIRECT_MINER : null;
+  const miner = (typeof flags.miner === 'string' && flags.miner) || process.env.FLOP_MINER || defaults?.miner || null;
+  const endpoint = (typeof flags.endpoint === 'string' && flags.endpoint) || process.env.FLOP_MINER_ENDPOINT || defaults?.endpoint || null;
+  const model = (typeof flags.model === 'string' && flags.model) || process.env.FLOP_MODEL || defaults?.model || null;
+  const maxFlop = (typeof flags['max-flop'] === 'string' && flags['max-flop']) || process.env.FLOP_MAX_FLOP || defaults?.maxFlop || '0.9';
+  const maxTokens = Number(flags['max-tokens'] || process.env.FLOP_MAX_TOKENS || defaults?.maxTokens || 600);
+  const maxDurationSeconds = Number(flags['max-duration'] || process.env.FLOP_MAX_DURATION || defaults?.maxDurationSeconds || 1200);
+  const missing = [
+    !miner && '--miner 或 FLOP_MINER',
+    !endpoint && '--endpoint 或 FLOP_MINER_ENDPOINT',
+    !model && '--model 或 FLOP_MODEL',
+  ].filter(Boolean);
+  if (missing.length) {
+    fail(`錢包直連推論需要指定礦工參數：${missing.join('、')}。測試網已內建 2026-12-01 驗證可用的 tensormesh 礦工，見 README。`, 7);
+  }
+  return { miner, endpoint, model, maxFlop, maxTokens, maxDurationSeconds };
+}
+
+function resolveRpcWs(net) {
+  const ws = net.rpcWs || process.env.FLOP_RPC_WS;
+  if (!ws) {
+    fail('這個網路沒有內建 RPC WebSocket，也不會自行猜測。請從官方文件填 FLOP_RPC_WS。測試網內建 wss://testnet.flop.network。', 8);
+  }
+  return ws;
+}
+
+async function connectDurableApi(ctx) {
+  const requestTimeoutMs = Number(process.env.FLOP_RPC_REQUEST_TIMEOUT_MS || DEFAULT_RPC_REQUEST_TIMEOUT_MS);
+  log(`連接 RPC WebSocket（請求逾時 ${requestTimeoutMs} ms）：${resolveRpcWs(ctx.net)}`);
+  return createDurableApi({
+    rpcWs: resolveRpcWs(ctx.net),
+    genesisHash: ctx.net.genesisHash,
+    requestTimeoutMs,
+  });
+}
+
+function resolveChannelId(ctx, flags) {
+  if (typeof flags.channel === 'string' && flags.channel) return hexChannelId(flags.channel);
+  const state = loadState(ctx.stateFile);
+  if (state.lastSessionChannelId) return hexChannelId(state.lastSessionChannelId);
+  const intent = readSecretJson(sessionPaths(ctx).intent);
+  if (intent?.channelId) return hexChannelId(intent.channelId);
+  return null;
+}
+
+async function cmdSession(ctx, sub, flags) {
+  const action = sub || 'run';
+  if (action === 'run') return cmdSessionRun(ctx, flags);
+  if (action === 'expire') return cmdSessionExpire(ctx, flags);
+  if (action === 'timeout') return cmdSessionTimeout(ctx, flags);
+  fail(`未知的 session 子指令：${action}。可用 run、expire、timeout。`, 1);
+}
+
+async function cmdSessionRun(ctx, flags) {
+  const info = requireWallet(ctx);
+  const miner = resolveDirectMiner(ctx, flags);
+  const via = flags.via && flags.via !== true ? String(flags.via) : 'force';
+  if (via !== 'force') fail('目前只支援 --via force（錢包直連 force-open）。', 7);
+  const prompt = (typeof flags.prompt === 'string' && flags.prompt) ? flags.prompt : 'Say hello in five words. /no_think';
+  const paths = sessionPaths(ctx);
+
+  log('準備用同一個錢包對獨立礦工做一次付費推理（via=force）。');
+  log(`錢包：${info.address}`);
+  log(`帳戶頁：${explorerAccountUrl(ctx.net, info.address)}`);
+  log(`礦工：${miner.miner}`);
+  log(`端點：${miner.endpoint}`);
+  log(`模型：${miner.model}，押金上限 ${miner.maxFlop} FLOP，max-tokens=${miner.maxTokens}，max-duration=${miner.maxDurationSeconds}s`);
+  log('會先做 RPC 健康檢查：連續 3 次回應都在 15 秒內才開通道；等滿約 30 分鐘沒過就停止，不會花錢。forceOpen 只會送出一次。');
+
+  const health = await waitForRpcHealth({
+    rpcHttp: ctx.net.rpcHttp,
+    config: loadRpcHealthConfig(process.env),
+    log: (m) => log(m),
+  });
+  if (!health.ok) {
+    throw new RetryStopError(health.message, { exitCode: 2, code: health.code });
+  }
+
+  const uninstall = installProcessGuards((m) => log(m));
+  let api;
+  try {
+    api = await connectDurableApi(ctx);
+    const existing = readSecretJson(paths.intent);
+    if (existing?.channelId) {
+      const snap = await snapshotChannel(api, existing.channelId);
+      const plan = recoveryForChannelState(snap.state);
+      const channelId = hexChannelId(existing.channelId);
+      const pub = publicIntentSummary(existing);
+      if (snap.state === 'PendingAck' || snap.state === 'Open') {
+        saveState(ctx.stateFile, { lastSessionStatus: snap.state === 'Open' ? 'opened' : 'pending_ack', lastSessionChannelId: channelId });
+        throw new RetryStopError(
+          `本機還有一次未結束的直連 session（channel ${pub.channelId}，鏈上狀態 ${snap.state}）。不會再送一次 forceOpen。${plan.reason}`,
+          { exitCode: 5 },
+        );
+      }
+      log(`本機復原檔對應的通道目前是 ${snap.state || 'Missing'}，可以開始新的一次。復原種子不會顯示。`);
+    }
+
+    const { pair } = await loadSigner(ctx);
+    const result = await runDurableDirectSession({
+      api,
+      pair,
+      ...miner,
+      prompt,
+      intentPath: paths.intent,
+      verifiedPath: paths.verified,
+      log: (m) => log(m),
+    });
+    saveState(ctx.stateFile, {
+      lastSessionStatus: 'settled',
+      lastSessionChannelId: result.channelId,
+      lastSessionSettleTx: result.settleTx,
+      lastSessionMiner: result.miner,
+      lastSettlementTx: result.settleTx,
+      lastSessionAt: nowTaipei(),
+    });
+    if (result.reply) log(`模型回覆摘要：${String(result.reply).replace(/\s+/g, ' ').slice(0, 400)}`);
+    if (result.channelId) log(`channel：${result.channelId}`);
+    if (result.settleTx) await printTxUrls(ctx.net, result.settleTx);
+    const vouchers = await fetchVouchers(ctx.net, info.address);
+    if (vouchers.ok) {
+      const sum = summarizeVouchers(vouchers.json);
+      log(`voucher API：目前 ${sum.count} 張（${ctx.net.explorerUrl}/api/accounts/${info.address}/vouchers）`);
+    } else {
+      log(`查詢 voucher 失敗：${describeHttpError(vouchers).text}`);
+    }
+    const acc = await explorerAccount(ctx.net, info.address);
+    if (acc.ok && acc.json) log(`目前錢包餘額：${flopFromRaw(acc.json.balance ?? acc.json.free)} FLOP`);
+    return result;
+  } catch (err) {
+    if (err instanceof RetryStopError) throw err;
+    const intent = readSecretJson(paths.intent);
+    const ch = hexChannelId(err?.channelId) || hexChannelId(intent?.channelId) || null;
+    if (ch) saveState(ctx.stateFile, { lastSessionStatus: 'unknown', lastSessionChannelId: ch, lastSessionAt: nowTaipei() });
+    const msg = String(err?.message ?? err).slice(0, 400);
+    log(`直連推論沒有完成：${msg}${ch ? `（channel ${ch}）` : ''}。不會自動再送 forceOpen。礦工未 ack 時用 session expire；通道已 Open 且超過時限時用 session timeout。`);
+    throw new RetryStopError(msg, { exitCode: err?.exitCode || 5, extra: err?.diagnostics ? redact(err.diagnostics) : undefined });
+  } finally {
+    if (api) await api.disconnect().catch(() => {});
+    uninstall();
+  }
+}
+
+async function cmdSessionExpire(ctx, flags) {
+  return cmdSessionRecover(ctx, flags, 'expire');
+}
+
+async function cmdSessionTimeout(ctx, flags) {
+  return cmdSessionRecover(ctx, flags, 'timeout');
+}
+
+async function cmdSessionRecover(ctx, flags, kind) {
+  requireWallet(ctx);
+  const channelId = resolveChannelId(ctx, flags);
+  if (!channelId) fail('找不到 channel id。請用 --channel 指定，或先有一次留下本機復原檔的 session run。', 7);
+  log(`準備對 channel ${channelId} 送一次 ${kind === 'expire' ? 'expireForceOpen' : 'timeout'}。只送一次，不會重試迴圈。`);
+  const uninstall = installProcessGuards((m) => log(m));
+  let api;
+  try {
+    api = await connectDurableApi(ctx);
+    const { pair } = await loadSigner(ctx);
+    const result = kind === 'expire'
+      ? await expireForceOpen({ api, pair, channelId, log: (m) => log(m) })
+      : await timeoutChannel({ api, pair, channelId, log: (m) => log(m) });
+    if (!result.submitted) {
+      log(result.reason || '目前狀態不需要送出這筆復原交易。');
+      return result;
+    }
+    saveState(ctx.stateFile, {
+      lastSessionStatus: kind === 'expire' ? 'expired' : 'timed_out',
+      lastSessionChannelId: result.channelId,
+      lastSessionRecoverTx: result.txHash,
+      lastSettlementTx: result.txHash,
+      lastSessionAt: nowTaipei(),
+    });
+    if (result.txHash) await printTxUrls(ctx.net, result.txHash);
+    return result;
+  } finally {
+    if (api) await api.disconnect().catch(() => {});
+    uninstall();
+  }
+}
+
 async function cmdAll(ctx, flags) {
   log('開始完整流程（同一個目錄、同一個錢包）。暫時失敗會自動重試；確定無法進行的錯誤才會停止。推論在收據未確認前不會重送。');
   if (existsSync(ctx.keystore)) {
@@ -1361,8 +1617,14 @@ async function cmdAll(ctx, flags) {
     await cmdWallet(ctx, 'create');
   }
   await cmdFund(ctx);
-  await cmdEnroll(ctx);
-  await cmdInfer(ctx, flags);
+  const forceDirect = String(flags.via || '') === 'force' || (ctx.net.network === 'testnet' && !readGatewayKey(ctx));
+  if (forceDirect) {
+    log('測試網閘道若尚未開放錢包註冊，改走錢包直連付費推理（session run --via force）。forceOpen 只會送一次，不會進入重試迴圈。');
+    await cmdSession(ctx, 'run', { ...flags, via: 'force' });
+  } else {
+    await cmdEnroll(ctx);
+    await cmdInfer(ctx, flags);
+  }
   log('完整流程結束，最後再輸出一次狀態。');
   await cmdStatus(ctx);
 }
@@ -1384,7 +1646,7 @@ async function main() {
   ctx.net = net;
 
   log(`FLOP agent｜網路=${net.network}｜目錄=${ctx.dir}`);
-  if (['fund', 'enroll', 'infer', 'all'].includes(cmd)) logRetrySettings();
+  if (['fund', 'enroll', 'infer', 'all'].includes(cmd) && String(parsed.flags.via || '') !== 'force' && cmd !== 'session') logRetrySettings();
 
   switch (cmd) {
     case 'wallet':
@@ -1397,7 +1659,11 @@ async function main() {
       await cmdEnroll(ctx);
       break;
     case 'infer':
-      await cmdInfer(ctx, parsed.flags);
+      if (String(parsed.flags.via || '') === 'force') await cmdSession(ctx, 'run', parsed.flags);
+      else await cmdInfer(ctx, parsed.flags);
+      break;
+    case 'session':
+      await cmdSession(ctx, sub || 'run', parsed.flags);
       break;
     case 'status':
       await cmdStatus(ctx);
