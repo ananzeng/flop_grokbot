@@ -8,3 +8,6 @@ devnet-gateway-key
 .enroll-response.json
 .generate-wallet.log
 .chat-response.json
+.session-intent.json
+.session-verified.json
+.session-intent.prev.json

@@ -1,6 +1,6 @@
 # FLOP 代理腳本
 
-用同一個測試錢包，在本機完成：建立錢包、向官方水龍頭領測試 FLOP、註冊閘道、只發一次推論、查詢結算狀態。這樣就不必每次請助理逐步代跑，也比較省 token。
+用同一個測試錢包，在本機完成：建立錢包、向官方水龍頭領測試 FLOP、註冊閘道或改走錢包直連付費推理、只發一次推論、查詢結算與 voucher。這樣就不必每次請助理逐步代跑，也比較省 token。
 
 這個腳本**不是挖礦程式**。官方可跑的礦工路徑目前是 Linux + NVIDIA + Docker + `miner-vllm-toploc`，[Mac mini M4 不能當官方礦工](https://docs.flop.network/docs/run-miner)。本腳本只做代理端的領幣、註冊與推論。
 
@@ -12,7 +12,7 @@
 - 能連到官方端點：`https://faucet.flop.network`、`https://api.flop.network`、`https://rpc.devnet.flop.network`、`https://explorer.devnet.flop.network`
 - 不需要 NVIDIA GPU，也不需要瀏覽器登入或驗證碼（匿名 25 FLOP 這條是 HTTP API）
 
-建議版本：腳本依賴 `@flop-labs/cli` **0.10.3 或更新**（官方要求測試網至少 0.8.3；0.10.x 才有測試網簽名領水與目前 runtime 1014040）。較舊的版本無法對應後來的 runtime。
+建議版本：腳本依賴 `@flop-labs/cli` **0.10.5 或更新**（官方要求測試網至少 0.8.3；0.10.x 才有測試網簽名領水與目前 runtime。0.10.5 的 SDK `runDirectSession` 已在測試網錢包直連路徑驗證過）。較舊的版本無法對應後來的 runtime。
 
 ## 安裝
 
@@ -77,8 +77,8 @@ chmod +x flop_agent.sh flop-agent.mjs
 重點：
 
 - **領水**：測試網每個錢包每滾動 24 小時 10 FLOP，由 CLI（0.10.x）本機簽名後送出。全站每日額度很搶手，常回 429 `daily_cap`（沒有扣款），腳本會依伺服器的 retry-after 等候，最多 `FAUCET_MAX_ATTEMPTS`（預設 6）次，不會密集重試。CLI 逾時時結果不明：腳本會保留 nonce，之後用**同一個 nonce** 對帳，水龍頭保證同一 nonce 不會付兩次。
-- **推論目前做不到**：截至 2026-11-28，測試網閘道沒有開放錢包註冊（`/v1/enroll/wallet/challenge` 回 404），未帶 API key 的請求回 402 `payment_required`（"Direct public payment-proof settlement is not enabled. Use a funded FLOP API key."）。因此 `enroll`／`infer` 在測試網會停下並說明原因。官方 CLI 的 `flop agent credential` 會**另外建立並領水第二個錢包**，所以本腳本不使用它。
-- **是否計分**：測試網目前是「未計分開放期」。官方說憑證（voucher）從未來某次升級公告的最終確認區塊才開始算，之前的活動不計分也不補算；領到的測試 FLOP 沒有價值、也不算空投額度。
+- **閘道註冊仍未開放，但錢包直連推論已可用**：截至 2026-12-01，測試網閘道仍沒有開放錢包註冊（`/v1/enroll/wallet/challenge` 回 404），所以 `enroll`／一般的閘道 `infer` 還是會停下並說明原因。請改用 `session run --via force`，用同一個錢包直接向獨立礦工付費推理一次。官方 CLI 的 `flop agent credential` 會**另外建立並領水第二個錢包**，所以本腳本不使用它。
+- **憑證（voucher）**：付費推理向獨立礦工結算成功後，才會得到 voucher。只持有或領取測試 FLOP 不會得到憑證。查詢：`https://testnet.flopscan.io/api/accounts/<SS58>/vouchers`。瀏覽器交易連結請用 `https://testnet.flopscan.io/transactions/<hash>`（`/tx/` 會 404）。
 - Devnet 的活動不會帶到測試網，測試網也可能重置。
 
 ## 錢包目錄
@@ -90,6 +90,8 @@ chmod +x flop_agent.sh flop-agent.mjs
 - `wallet.keystore.json` — 加密的 sr25519 keystore
 - `.keystore-password` — keystore 密碼
 - `gateway-key` — 閘道 bearer（註冊成功後才有）
+- `.session-intent.json` — 直連 session 的復原資料（含 session seed；在 forceOpen 前寫入）
+- `.session-verified.json` — 通過驗證的推理輸出與結算證明
 
 請自行備份這個目錄，也千萬不要把上述檔案傳到聊天、Git 或雲端相簿。
 
@@ -116,11 +118,20 @@ chmod +x flop_agent.sh flop-agent.mjs
 # 恰好一次短推論，並等待收據結算（結果不明時先查收據，不會盲目重送）
 ./flop_agent.sh --dir ~/flop-devnet-wallet infer
 
-# 查餘額、閘道健康、額度與最近收據
+# 測試網：錢包直連付費推理一次（不靠閘道註冊）。預設使用已驗證的 tensormesh 礦工，押金上限 0.9 FLOP。
+./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet session run
+
+# 礦工一直沒 ack：送一次 expireForceOpen 取回押金
+./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet session expire
+
+# 通道已開但超過 max-duration：送一次 timeout 取回押金
+./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet session timeout
+
+# 查餘額、閘道健康、額度、直連 session 與 voucher
 ./flop_agent.sh --dir ~/flop-devnet-wallet status
 
-# 按順序跑完：重用或建立錢包 → 領水 → 註冊 → 一次推論 → 狀態
-# 暫時失敗會自動重試；確定無法進行的錯誤才會停止。不會改開新錢包。
+# 按順序跑完：重用或建立錢包 → 領水 →（devnet：註冊與閘道推論；testnet 無閘道憑證時改為 session run）→ 狀態
+# 暫時失敗會自動重試；直連 forceOpen 不會重試。確定無法進行的錯誤才會停止。不會改開新錢包。
 ./flop_agent.sh --dir ~/flop-devnet-wallet all
 ```
 
@@ -133,7 +144,45 @@ chmod +x flop_agent.sh flop-agent.mjs
 
 每一步都會用**台北時間（UTC+8）**印出時間戳。凡是上鏈的項目，會盡量同時給出瀏覽器的**交易 URL** 與**區塊 URL**。閘道註冊本身不上鏈，腳本會明白寫出「沒有註冊交易」。
 
+## 測試網錢包直連推論（2026-12-01）
+
+測試網閘道目前仍未開放錢包註冊，但可以用官方 SDK 的 `runDirectSession`（`via=force`）直接對獨立礦工付費推理。成功結算後，voucher API 會記上一張憑證。
+
+已驗證可用的礦工（2026-12-01，結算區塊 501,191，0.9 FLOP voucher）：
+
+| 項目 | 值 |
+| --- | --- |
+| 礦工 | `5Hmtfq6pvbGLQnjmrcTuQX87anHmXKsS464Y7vAUBBJmhj9y` |
+| 端點 | `https://edge-01.f.tensormesh.app` |
+| 模型 | `qwen/qwen3-8b` |
+| 建議押金上限 | 0.9 FLOP |
+| max-tokens | 600 |
+| max-duration | 1200 秒 |
+
+```bash
+./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet session run
+# 等價：
+./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet infer --via force
+```
+
+流程重點（這些修正是為了撐過很慢的測試網 RPC，避免押金卡住卻找不到 session 種子）：
+
+1. **RPC 健康閘門**：開通道前會連續讀 3 次區塊頭，每次都要在 15 秒內回來才繼續；約 30 分鐘沒過就停止，**不會花錢**。
+2. **自己的 WebSocket，請求逾時 180 秒**（測試網 RPC 常比預設 60 秒慢）。
+3. **在送出 forceOpen 之前**，先把 session seed 存成權限 `600` 的 `.session-intent.json`。程式中途掛了也能對帳或復原，種子**不會印到終端機**。
+4. **每個已授權的嘗試只送一次 forceOpen**。若本機還有未結束的通道，腳本會拒絕再開新的，改請你對帳，或使用下面的復原指令。
+5. 推理結果與結算證明在驗證通過時寫入 `.session-verified.json`（權限 600）。
+6. 單一個 WebSocket 逾時不會讓整支程式直接結束。
+
+復原（都只送一次，沒有重試迴圈）：
+
+- 礦工一直沒有 ack，通道停在 `PendingAck`：`session expire`（`expireForceOpen`）取回押金。
+- 通道已 `Open`，但超過 max-duration 無法使用：`session timeout` 取回押金。
+
+瀏覽器請用 `https://testnet.flopscan.io/transactions/<hash>`，不要用 `/tx/`。
+
 ## 暫時失敗會自動重試
+
 
 閘道健康檢查（例如 `/health` 回 503 `no_live_offers`）、水龍頭領水、閘道註冊，以及網路錯誤、逾時、HTTP 5xx、429，預設會**一直重試**直到成功，或你按下 Ctrl-C 乾淨結束。每次嘗試都會印出台北時間的日誌，並用指數退避（有抖動）；若回應帶有 `Retry-After`，會改等那個時間，即使比上限更長。
 
@@ -199,14 +248,17 @@ export FLOP_EXPLORER_URL=
 | HTTP 524 或請求逾時 | 多半是邊緣／閘道逾時，不代表鏈上一定沒入帳或收據一定失敗。 | 腳本會先查收據與鏈上 nonce，確認未被接受才用同一把 Idempotency-Key 再送。若收據已是 released（未扣款），改用新的 key，並遵守回應裡的 Retry-After（例如 Cloudflare 524 常要求等 120 秒）。**不要**另外再送一次付費推論。也可用 `status` 查。 |
 | 收據狀態 `released` | 閘道已釋放保留額度，常見於回應 503 且沒有 `channel_id`，通常不會上鏈扣款。這是終態，不是「還在結算」。 | 腳本不會空等，也不會重送同一把 Idempotency-Key；確認未扣款後才會用新的 key 再試。 |
 | 水龍頭冷卻／每日上限 | 同一地址匿名檔約 24 小時一次。 | 已領過或餘額已滿 1 FLOP 會跳過。若回覆有重置時間，會等到那時再試同一個錢包；沒有重置時間則停止並說明，不會密集重打。不要改開新錢包迴圈領水。 |
-| `RUNTIME_INCOMPATIBLE` | CLI 太舊，對不上鏈上 runtime。 | 在腳本目錄重新 `npm install`，確認 `@flop-labs/cli` 為 0.7.2 或更新。 |
+| `RUNTIME_INCOMPATIBLE` | CLI 太舊，對不上鏈上 runtime。 | 在腳本目錄重新 `npm install`，確認 `@flop-labs/cli` 為 0.10.5 或更新。 |
+| RPC 健康檢查放棄（`RPC_SLOW_GAVE_UP`） | 測試網 RPC 在約 30 分鐘內沒有連續 3 次於 15 秒內回應。 | 腳本此時**還沒開通道、也還沒花錢**。稍後再跑同一個錢包的 `session run` 即可。 |
+| 直連通道停在 `PendingAck` | 已送出 forceOpen，但礦工沒有 ack。 | 不要再送一次 forceOpen。用同一個錢包執行 `session expire` 取回押金。 |
+| 直連通道已 `Open` 但推理無法完成 | 礦工已 ack，但超過 max-duration 仍無法結算。 | 不要再送一次 forceOpen。等到時限後用 `session timeout` 取回押金。 |
 
 ## 安全注意
 
 - 官方不會向你要助記詞或先轉真金。FLOP 代幣尚未發行；任何「領主網幣、先存款」的網站都不是官方。見 [Official links](https://docs.flop.network/docs/official-links)。
 - 只使用 `flop.network`、`docs.flop.network`、`faucet.flop.network`、`api.flop.network`、`explorer.devnet.flop.network` 等官方域名。
 - 正牌領取或註冊不會要求你授權代幣或先轉帳。
-- 不要把 `wallet.keystore.json`、`.keystore-password`、`gateway-key` 貼到聊天或提交到 git。
+- 不要把 `wallet.keystore.json`、`.keystore-password`、`gateway-key`、`.session-intent.json`、`.session-verified.json` 貼到聊天或提交到 git。
 
 ## 官方文件
 
