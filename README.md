@@ -71,12 +71,15 @@ chmod +x flop_agent.sh flop-agent.mjs
 ```bash
 ./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet wallet create   # 或重用既有 keystore
 ./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet fund            # 簽名領 10 FLOP
+# 即使餘額已滿 1 FLOP，仍用同一筆申請每 5 秒重試，最長 6 小時（進佇列／到帳、被拒絕、429／封鎖，或時限到會停）：
+./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet fund --force --every 5 --max-hours 6 --status-file ./faucet-loop-status.json
 ./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet status
 ```
 
 重點：
 
-- **領水**：測試網每個錢包每滾動 24 小時 10 FLOP，由 CLI（0.10.x）本機簽名後送出。全站每日額度很搶手，常回 429 `daily_cap`（沒有扣款），腳本會依伺服器的 retry-after 等候，最多 `FAUCET_MAX_ATTEMPTS`（預設 6）次，不會密集重試。CLI 逾時時結果不明：腳本會保留 nonce，之後用**同一個 nonce** 對帳，水龍頭保證同一 nonce 不會付兩次。
+- **領水**：測試網每個錢包每滾動 24 小時 10 FLOP，由 CLI（0.10.x）本機簽名後送出。預設在餘額已滿 1 FLOP 或已領過時會跳過。全站每日額度很搶手，一般 `fund` 若收到 429 `daily_cap`（沒有扣款），會依伺服器的 retry-after 等候，最多 `FAUCET_MAX_ATTEMPTS`（預設 6）次，不會密集重試。CLI 逾時時結果不明：腳本會保留 nonce，之後用**同一個 nonce** 對帳，水龍頭保證同一 nonce 不會付兩次。
+- **強制迴圈領水**：`fund --force --every 5 --max-hours 6` 會忽略「餘額 ≥ 1 則跳過」，用同一筆簽名申請（同一個 nonce）每隔指定秒數重試，直到申請進佇列並到帳、被額度／冷卻／資格拒絕、收到 HTTP 429 或封鎖／濫用回覆，或達到時限。佇列已滿、申請沒送到水龍頭時會重用同一個 nonce；只有水龍頭明確說該 nonce 已過期、無效或作廢時才另簽一筆。一旦回覆已受理／排隊或結果不明，只對同一 nonce 對帳，不再另簽。若回應帶 `Retry-After`，會至少等那麼久。此模式較密集，有可能被水龍頭視為濫用。
 - **閘道註冊仍未開放，但錢包直連推論已可用**：截至 2026-12-01，測試網閘道仍沒有開放錢包註冊（`/v1/enroll/wallet/challenge` 回 404），所以 `enroll`／一般的閘道 `infer` 還是會停下並說明原因。請改用 `session run --via force`，用同一個錢包直接向獨立礦工付費推理一次。官方 CLI 的 `flop agent credential` 會**另外建立並領水第二個錢包**，所以本腳本不使用它。
 - **憑證（voucher）**：付費推理向獨立礦工結算成功後，才會得到 voucher。只持有或領取測試 FLOP 不會得到憑證。查詢：`https://testnet.flopscan.io/api/accounts/<SS58>/vouchers`。瀏覽器交易連結請用 `https://testnet.flopscan.io/transactions/<hash>`（`/tx/` 會 404）。
 - Devnet 的活動不會帶到測試網，測試網也可能重置。
