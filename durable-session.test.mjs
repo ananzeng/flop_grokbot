@@ -20,8 +20,11 @@ import {
   installProcessGuards,
   hexChannelId,
   TESTNET_DIRECT_MINER,
+  DEFAULT_MAX_DURATION_BLOCKS,
   DEFAULT_RPC_HEALTH,
   DEFAULT_RPC_REQUEST_TIMEOUT_MS,
+  blocksToMaxDurationSeconds,
+  timeoutReadiness,
 } from './durable-session.mjs';
 
 let passed = 0;
@@ -199,8 +202,35 @@ test('hexChannelId and known testnet miner defaults', () => {
   assert.equal(TESTNET_DIRECT_MINER.endpoint, 'https://edge-01.f.tensormesh.app');
   assert.equal(TESTNET_DIRECT_MINER.model, 'qwen/qwen3-8b');
   assert.equal(TESTNET_DIRECT_MINER.maxFlop, '0.9');
-  assert.equal(TESTNET_DIRECT_MINER.maxDurationSeconds, 1200);
+  assert.equal(TESTNET_DIRECT_MINER.maxDurationBlocks, 3600);
+  assert.equal('maxDurationSeconds' in TESTNET_DIRECT_MINER, false);
+  assert.equal(DEFAULT_MAX_DURATION_BLOCKS, 3600);
   assert.equal(DEFAULT_RPC_REQUEST_TIMEOUT_MS, 180_000);
+});
+
+test('default max-duration is 3600 blocks and converts back through the SDK formula', () => {
+  assert.equal(DEFAULT_MAX_DURATION_BLOCKS, 3600);
+  // 6s blocks: 3600 blocks must map to seconds that the SDK converts back to 3600.
+  const blockMs = 6000n;
+  const seconds = blocksToMaxDurationSeconds(3600, blockMs);
+  const sdkBlocks = (BigInt(seconds) * 1000n + blockMs - 1n) / blockMs;
+  assert.equal(sdkBlocks, 3600n);
+  const seconds12 = blocksToMaxDurationSeconds(1200, 12_000n);
+  const sdk12 = (BigInt(seconds12) * 1000n + 12_000n - 1n) / 12_000n;
+  assert.equal(sdk12, 1200n);
+});
+
+test('timeoutReadiness waits for openedAt + max-duration blocks', () => {
+  const early = timeoutReadiness({ currentBlock: 100, openedAt: 10, maxDuration: 3600 });
+  assert.equal(early.ready, false);
+  assert.equal(early.readyAfter, 3610n);
+  assert.equal(early.remainingBlocks, 3511n);
+  assert.match(early.reason, /尚未超過 openedAt \+ max-duration/);
+  const ready = timeoutReadiness({ currentBlock: 3611, openedAt: 10, maxDuration: 3600 });
+  assert.equal(ready.ready, true);
+  assert.equal(ready.remainingBlocks, 0n);
+  const exact = timeoutReadiness({ currentBlock: 3610, openedAt: 10, maxDuration: 3600 });
+  assert.equal(exact.ready, false);
 });
 
 run();

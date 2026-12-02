@@ -11,6 +11,8 @@ import {
   classifyFaucetClaim,
   waitMsForAttempt,
   decideNonce,
+  nextHigherNonce,
+  describeFaucetLimits,
   runFaucetClaimLoop,
   DEFAULT_EVERY_SECONDS,
   DEFAULT_MAX_HOURS,
@@ -96,7 +98,7 @@ test('classify: paid when a tx hash is present', () => {
   assert.equal(c.amount, 10);
 });
 
-test('classify: 503 faucet_busy / did not reach faucet is retryable with same nonce', () => {
+test('classify: 503 faucet_busy / did not reach faucet is retryable with a fresh higher nonce', () => {
   const c = classifyFaucetClaim({
     ok: false,
     status: 503,
@@ -107,8 +109,8 @@ test('classify: 503 faucet_busy / did not reach faucet is retryable with same no
   }, 503);
   assert.equal(c.kind, 'did_not_reach');
   assert.equal(c.stop, false);
-  assert.equal(c.reuseNonce, true);
-  assert.equal(c.freshNonce, false);
+  assert.equal(c.reuseNonce, false);
+  assert.equal(c.freshNonce, true);
   assert.equal(c.retryAfterMs, 3000);
 });
 
@@ -194,17 +196,31 @@ test('decideNonce only rotates when classification asks for a fresh nonce', () =
   assert.deepEqual(decideNonce('old', { freshNonce: true }, next), { nonce: 'new-1', rotated: true });
 });
 
-test('loop reuses one nonce across did-not-reach attempts until paid', async () => {
+test('nextHigherNonce always returns a strictly higher numeric nonce', () => {
+  assert.equal(nextHigherNonce('100', '200'), '200');
+  assert.equal(nextHigherNonce('100', '50'), '101');
+  assert.equal(nextHigherNonce('100', '100'), '101');
+});
+
+test('describeFaucetLimits mentions minimumRefillSpendFlop when the faucet publishes it', () => {
+  const d = describeFaucetLimits({
+    faucet: { agent: { minimumRefillSpendFlop: '0.5', refillFlop: 10, rolling24HourCapFlop: 10 } },
+  });
+  assert.equal(d.minimumRefillSpendFlop, '0.5');
+  assert.match(d.message, /0\.5 FLOP/);
+  assert.match(d.message, /minimumRefillSpendFlop/);
+});
+
+test('loop signs a fresh higher nonce after faucet_busy / did-not-reach, then pays', async () => {
   const seen = [];
-  let n = 0;
+  let minted = 1000;
   const result = await runFaucetClaimLoop({
     everyMs: 0,
     maxMs: 60_000,
-    newNonce: () => 'n-1',
+    newNonce: () => { minted += 1; return String(minted); },
     submitClaim: async (nonce) => {
       seen.push(nonce);
-      n += 1;
-      if (n < 3) {
+      if (seen.length < 3) {
         return {
           status: 503,
           json: {
@@ -220,12 +236,14 @@ test('loop reuses one nonce across did-not-reach attempts until paid', async () 
     },
     sleepFn: async () => {},
   });
-  assert.deepEqual(seen, ['n-1', 'n-1', 'n-1']);
+  assert.deepEqual(seen, ['1001', '1002', '1003']);
   assert.equal(result.stopReason, 'paid');
   assert.equal(result.paid, true);
   assert.equal(result.attempts, 3);
   assert.equal(result.txHash, '0xok');
-  assert.equal(result.nonce, 'n-1');
+  assert.equal(result.nonce, '1003');
+  assert.ok(BigInt(seen[1]) > BigInt(seen[0]));
+  assert.ok(BigInt(seen[2]) > BigInt(seen[1]));
 });
 
 test('loop polls the same nonce after queued / unknown and never signs a second one', async () => {

@@ -12,7 +12,7 @@
 - 能連到官方端點：`https://faucet.flop.network`、`https://api.flop.network`、`https://rpc.devnet.flop.network`、`https://explorer.devnet.flop.network`
 - 不需要 NVIDIA GPU，也不需要瀏覽器登入或驗證碼（匿名 25 FLOP 這條是 HTTP API）
 
-建議版本：腳本依賴 `@flop-labs/cli` **0.10.5 或更新**（官方要求測試網至少 0.8.3；0.10.x 才有測試網簽名領水與目前 runtime。0.10.5 的 SDK `runDirectSession` 已在測試網錢包直連路徑驗證過）。較舊的版本無法對應後來的 runtime。
+建議版本：腳本依賴 `@flop-labs/cli` **0.10.8 或更新**（官方要求測試網至少 0.8.3；0.10.x 才有測試網簽名領水與目前 runtime。0.10.8 的 SDK 會在未指定時把直連通道開成 3600 區塊，並提供不需錢包的 `listDirectSessionOffers`）。較舊的版本無法對應後來的 runtime。
 
 ## 安裝
 
@@ -65,21 +65,25 @@ chmod +x flop_agent.sh flop-agent.mjs
 | 水龍頭 | `https://faucet.flop.network`（簽名領取 `POST /v1/testnet/agent-claims`） |
 | 推論閘道 | `https://gateway.testnet.flop.network` |
 | 瀏覽器 | `https://testnet.flopscan.io` |
+| 報價索引 | `https://mailbox.testnet.flop.network`（`GET /api/session-offers`；也可用 `FLOP_INDEXER_URL`） |
 
 用法：
 
 ```bash
 ./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet wallet create   # 或重用既有 keystore
 ./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet fund            # 簽名領 10 FLOP
-# 即使餘額已滿 1 FLOP，仍用同一筆申請每 5 秒重試，最長 6 小時（進佇列／到帳、被拒絕、429／封鎖，或時限到會停）：
+# 即使餘額已滿 1 FLOP，仍每 5 秒重試，最長 6 小時（到帳、被拒絕、429／封鎖，或時限到會停）。
+# 佇列已滿時等候後改簽較高 nonce；結果不明時用同一 nonce 對帳：
 ./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet fund --force --every 5 --max-hours 6 --status-file ./faucet-loop-status.json
+# 唯讀：查礦工現貨報價，不需要錢包，也不會送交易
+./flop_agent.sh --network testnet session offers --miner 5Hmtfq6pvbGLQnjmrcTuQX87anHmXKsS464Y7vAUBBJmhj9y --model qwen/qwen3-8b --max-flop 3.5
 ./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet status
 ```
 
 重點：
 
-- **領水**：測試網每個錢包每滾動 24 小時 10 FLOP，由 CLI（0.10.x）本機簽名後送出。預設在餘額已滿 1 FLOP 或已領過時會跳過。全站每日額度很搶手，一般 `fund` 若收到 429 `daily_cap`（沒有扣款），會依伺服器的 retry-after 等候，最多 `FAUCET_MAX_ATTEMPTS`（預設 6）次，不會密集重試。CLI 逾時時結果不明：腳本會保留 nonce，之後用**同一個 nonce** 對帳，水龍頭保證同一 nonce 不會付兩次。
-- **強制迴圈領水**：`fund --force --every 5 --max-hours 6` 會忽略「餘額 ≥ 1 則跳過」，用同一筆簽名申請（同一個 nonce）每隔指定秒數重試，直到申請進佇列並到帳、被額度／冷卻／資格拒絕、收到 HTTP 429 或封鎖／濫用回覆，或達到時限。佇列已滿、申請沒送到水龍頭時會重用同一個 nonce；只有水龍頭明確說該 nonce 已過期、無效或作廢時才另簽一筆。一旦回覆已受理／排隊或結果不明，只對同一 nonce 對帳，不再另簽。若回應帶 `Retry-After`，會至少等那麼久。此模式較密集，有可能被水龍頭視為濫用。
+- **領水**：測試網每個錢包每滾動 24 小時最多 10 FLOP，由 CLI（0.10.x）本機簽名後送出。預設在餘額已滿 1 FLOP 或已領過時會跳過。要領每日 10 FLOP 的 refill，水龍頭若公布 `minimumRefillSpendFlop`（目前為 0.5 FLOP），此錢包至少要先花過這麼多。全站每日額度很搶手，一般 `fund` 若收到 429 `daily_cap`（沒有扣款），會依伺服器的 retry-after 等候，最多 `FAUCET_MAX_ATTEMPTS`（預設 6）次，不會密集重試。CLI 逾時或結果不明：腳本會保留 nonce，之後用**同一個 nonce** 對帳，水龍頭保證同一 nonce 不會付兩次。
+- **強制迴圈領水**：`fund --force --every 5 --max-hours 6` 會忽略「餘額 ≥ 1 則跳過」，每隔指定秒數重試，直到到帳、被額度／冷卻／資格拒絕、收到 HTTP 429 或封鎖／濫用回覆，或達到時限。同一時間只會有一筆申請。佇列已滿、申請沒送到水龍頭（`faucet_busy`／`FAUCET_REFUSED`「did not reach the faucet」）時，依 CLI 0.10.5+ 的說明，該 nonce 可能已被消耗，所以等候後會改簽**較高的新 nonce**。一旦回覆已受理／排隊或結果不明，只對同一 nonce 對帳，不再另簽。若回應帶 `Retry-After`，會至少等那麼久。此模式較密集，有可能被水龍頭視為濫用。
 - **閘道註冊仍未開放，但錢包直連推論已可用**：截至 2026-12-01，測試網閘道仍沒有開放錢包註冊（`/v1/enroll/wallet/challenge` 回 404），所以 `enroll`／一般的閘道 `infer` 還是會停下並說明原因。請改用 `session run --via force`，用同一個錢包直接向獨立礦工付費推理一次。官方 CLI 的 `flop agent credential` 會**另外建立並領水第二個錢包**，所以本腳本不使用它。
 - **憑證（voucher）**：付費推理向獨立礦工結算成功後，才會得到 voucher。只持有或領取測試 FLOP 不會得到憑證。查詢：`https://testnet.flopscan.io/api/accounts/<SS58>/vouchers`。瀏覽器交易連結請用 `https://testnet.flopscan.io/transactions/<hash>`（`/tx/` 會 404）。
 - Devnet 的活動不會帶到測試網，測試網也可能重置。
@@ -122,12 +126,16 @@ chmod +x flop_agent.sh flop-agent.mjs
 ./flop_agent.sh --dir ~/flop-devnet-wallet infer
 
 # 測試網：錢包直連付費推理一次（不靠閘道註冊）。預設使用已驗證的 tensormesh 礦工，押金上限 0.9 FLOP。
+# 開通道前會先讀礦工報價；押金不夠或沒有報價就中止，不送交易。
 ./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet session run
+
+# 唯讀：查該礦工目前的簽名現貨報價（不需要 --dir，也不會花錢）
+./flop_agent.sh --network testnet session offers
 
 # 礦工一直沒 ack：送一次 expireForceOpen 取回押金
 ./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet session expire
 
-# 通道已開但超過 max-duration：送一次 timeout 取回押金
+# 通道已 Open，且目前區塊已超過 openedAt + max-duration（單位是區塊）：送一次 timeout 取回押金
 ./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet session timeout
 
 # 查餘額、閘道健康、額度、直連 session 與 voucher
@@ -147,7 +155,7 @@ chmod +x flop_agent.sh flop-agent.mjs
 
 每一步都會用**台北時間（UTC+8）**印出時間戳。凡是上鏈的項目，會盡量同時給出瀏覽器的**交易 URL** 與**區塊 URL**。閘道註冊本身不上鏈，腳本會明白寫出「沒有註冊交易」。
 
-## 測試網錢包直連推論（2026-12-01）
+## 測試網錢包直連推論（2026-12-02，v1.5.0）
 
 測試網閘道目前仍未開放錢包註冊，但可以用官方 SDK 的 `runDirectSession`（`via=force`）直接對獨立礦工付費推理。成功結算後，voucher API 會記上一張憑證。
 
@@ -160,7 +168,7 @@ chmod +x flop_agent.sh flop-agent.mjs
 | 模型 | `qwen/qwen3-8b` |
 | 建議押金上限 | 0.9 FLOP |
 | max-tokens | 600 |
-| max-duration | 1200 秒 |
+| max-duration | 未指定時為 3600 區塊（官方預設，礦工報價視窗；單位是區塊，不是秒） |
 
 ```bash
 ./flop_agent.sh --dir ~/flop-testnet-wallet --network testnet session run
@@ -171,16 +179,17 @@ chmod +x flop_agent.sh flop-agent.mjs
 流程重點（這些修正是為了撐過很慢的測試網 RPC，避免押金卡住卻找不到 session 種子）：
 
 1. **RPC 健康閘門**：開通道前會連續讀 3 次區塊頭，每次都要在 15 秒內回來才繼續；約 30 分鐘沒過就停止，**不會花錢**。
-2. **自己的 WebSocket，請求逾時 180 秒**（測試網 RPC 常比預設 60 秒慢）。
-3. **在送出 forceOpen 之前**，先把 session seed 存成權限 `600` 的 `.session-intent.json`。程式中途掛了也能對帳或復原，種子**不會印到終端機**。
-4. **每個已授權的嘗試只送一次 forceOpen**。若本機還有未結束的通道，腳本會拒絕再開新的，改請你對帳，或使用下面的復原指令。
-5. 推理結果與結算證明在驗證通過時寫入 `.session-verified.json`（權限 600）。
-6. 單一個 WebSocket 逾時不會讓整支程式直接結束。
+2. **報價預檢**：健康檢查通過後、送出任何交易之前，會用官方 `listDirectSessionOffers`（等同 `flop session offers`）讀礦工已簽名的現貨條件。若沒有有效報價，或最低押金超過 `--max-flop`，會中止並說明（例如「miner requires 11 FLOP」），**不會送交易**。也可用 `session offers` 單獨查詢，不需要錢包。
+3. **自己的 WebSocket，請求逾時 180 秒**（測試網 RPC 常比預設 60 秒慢）。
+4. **在送出 forceOpen 之前**，先把 session seed 存成權限 `600` 的 `.session-intent.json`。程式中途掛了也能對帳或復原，種子**不會印到終端機**。
+5. **每個已授權的嘗試只送一次 forceOpen**。若本機還有未結束的通道，腳本會拒絕再開新的，改請你對帳，或使用下面的復原指令。未指定 `--max-duration` 時，通道壽命是官方預設的 **3600 區塊**（礦工報價視窗）；若有指定，單位是區塊。
+6. 推理結果與結算證明在驗證通過時寫入 `.session-verified.json`（權限 600）。
+7. 單一個 WebSocket 逾時不會讓整支程式直接結束。
 
 復原（都只送一次，沒有重試迴圈）：
 
 - 礦工一直沒有 ack，通道停在 `PendingAck`：`session expire`（`expireForceOpen`）取回押金。
-- 通道已 `Open`，但超過 max-duration 無法使用：`session timeout` 取回押金。
+- 通道已 `Open`，且目前區塊已超過 `openedAt + max-duration`（單位是區塊）仍無法使用：`session timeout` 取回押金。若還沒到時限，指令不會送出交易，只會告訴你還要再等幾個區塊。
 
 瀏覽器請用 `https://testnet.flopscan.io/transactions/<hash>`，不要用 `/tx/`。
 
@@ -251,10 +260,10 @@ export FLOP_EXPLORER_URL=
 | HTTP 524 或請求逾時 | 多半是邊緣／閘道逾時，不代表鏈上一定沒入帳或收據一定失敗。 | 腳本會先查收據與鏈上 nonce，確認未被接受才用同一把 Idempotency-Key 再送。若收據已是 released（未扣款），改用新的 key，並遵守回應裡的 Retry-After（例如 Cloudflare 524 常要求等 120 秒）。**不要**另外再送一次付費推論。也可用 `status` 查。 |
 | 收據狀態 `released` | 閘道已釋放保留額度，常見於回應 503 且沒有 `channel_id`，通常不會上鏈扣款。這是終態，不是「還在結算」。 | 腳本不會空等，也不會重送同一把 Idempotency-Key；確認未扣款後才會用新的 key 再試。 |
 | 水龍頭冷卻／每日上限 | 同一地址匿名檔約 24 小時一次。 | 已領過或餘額已滿 1 FLOP 會跳過。若回覆有重置時間，會等到那時再試同一個錢包；沒有重置時間則停止並說明，不會密集重打。不要改開新錢包迴圈領水。 |
-| `RUNTIME_INCOMPATIBLE` | CLI 太舊，對不上鏈上 runtime。 | 在腳本目錄重新 `npm install`，確認 `@flop-labs/cli` 為 0.10.5 或更新。 |
+| `RUNTIME_INCOMPATIBLE` | CLI 太舊，對不上鏈上 runtime。 | 在腳本目錄重新 `npm install`，確認 `@flop-labs/cli` 為 0.10.8 或更新。 |
 | RPC 健康檢查放棄（`RPC_SLOW_GAVE_UP`） | 測試網 RPC 在約 30 分鐘內沒有連續 3 次於 15 秒內回應。 | 腳本此時**還沒開通道、也還沒花錢**。稍後再跑同一個錢包的 `session run` 即可。 |
 | 直連通道停在 `PendingAck` | 已送出 forceOpen，但礦工沒有 ack。 | 不要再送一次 forceOpen。用同一個錢包執行 `session expire` 取回押金。 |
-| 直連通道已 `Open` 但推理無法完成 | 礦工已 ack，但超過 max-duration 仍無法結算。 | 不要再送一次 forceOpen。等到時限後用 `session timeout` 取回押金。 |
+| 直連通道已 `Open` 但推理無法完成 | 礦工已 ack，但目前區塊已超過 openedAt + max-duration（區塊）仍無法結算。 | 不要再送一次 forceOpen。等到時限後用 `session timeout` 取回押金。 |
 
 ## 安全注意
 

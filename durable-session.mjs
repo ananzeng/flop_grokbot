@@ -17,13 +17,16 @@ import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 export const PLANCK = 10n ** 18n;
 
 /** Known-working independent miner on FLOP testnet (verified 2026-12-01, 0.9 FLOP voucher at block 501,191). */
+export const DEFAULT_MAX_DURATION_BLOCKS = 3600;
+
 export const TESTNET_DIRECT_MINER = {
   miner: '5Hmtfq6pvbGLQnjmrcTuQX87anHmXKsS464Y7vAUBBJmhj9y',
   endpoint: 'https://edge-01.f.tensormesh.app',
   model: 'qwen/qwen3-8b',
   maxFlop: '0.9',
   maxTokens: 600,
-  maxDurationSeconds: 1200,
+  // Unset max-duration uses the CLI/SDK default: 3600 blocks (the miner's offer window).
+  maxDurationBlocks: DEFAULT_MAX_DURATION_BLOCKS,
 };
 
 export const DEFAULT_RPC_HEALTH = {
@@ -62,6 +65,39 @@ export function flopToRaw(value) {
   }
   const frac = fracDigits.slice(0, 18).padEnd(18, '0');
   return BigInt(m[1]) * PLANCK + BigInt(frac);
+}
+
+/**
+ * Invert the SDK conversion: (seconds * 1000 + blockMs - 1) / blockMs == blocks.
+ * Used only when the caller explicitly sets --max-duration (in blocks).
+ */
+export function blocksToMaxDurationSeconds(blocks, blockMs) {
+  const b = BigInt(blocks);
+  const ms = BigInt(blockMs);
+  if (b <= 0n || ms <= 0n) throw new Error('max-duration 與區塊時間必須為正整數');
+  const seconds = (b * ms - ms + 1n + 999n) / 1000n;
+  if (seconds > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('max-duration 換算後的秒數超出安全整數範圍');
+  return Number(seconds);
+}
+
+/** Timeout is valid only once the current block is greater than openedAt + maxDuration (blocks). */
+export function timeoutReadiness({ currentBlock, openedAt, maxDuration } = {}) {
+  if (currentBlock == null || openedAt == null || maxDuration == null) {
+    return { ready: false, readyAfter: null, remainingBlocks: null, reason: '缺少 openedAt、max-duration 或目前區塊高度，無法判斷是否已到 timeout 時限。' };
+  }
+  const current = BigInt(currentBlock);
+  const opened = BigInt(openedAt);
+  const duration = BigInt(maxDuration);
+  const readyAfter = opened + duration;
+  if (current > readyAfter) {
+    return { ready: true, readyAfter, remainingBlocks: 0n };
+  }
+  return {
+    ready: false,
+    readyAfter,
+    remainingBlocks: readyAfter - current + 1n,
+    reason: `通道已 Open，但尚未超過 openedAt + max-duration 區塊（目前 ${current}，openedAt ${opened}，max-duration ${duration} 區塊，還要再等 ${readyAfter - current + 1n} 個區塊）。尚未送出 timeout 交易。`,
+  };
 }
 
 export function jsonReplacer(_key, value) {
@@ -291,16 +327,43 @@ export function hexChannelId(value) {
   return String(value);
 }
 
+async function currentBlockNumber(api) {
+  const head = await api.rpc.chain.getFinalizedHead();
+  const header = await api.rpc.chain.getHeader(head);
+  return BigInt(header.number.toString());
+}
+
+function channelFields(rec) {
+  let openedAt = null;
+  let maxDuration = null;
+  try {
+    const c = typeof rec?.unwrap === 'function' && (rec.isSome || rec.isSome === undefined) ? rec.unwrap() : rec;
+    if (c?.openedAt != null) openedAt = BigInt(c.openedAt.toString());
+    const sla = c?.sla;
+    if (sla?.maxDuration != null) maxDuration = BigInt(sla.maxDuration.toString());
+  } catch {}
+  return { openedAt, maxDuration };
+}
+
 async function snapshotChannel(api, channelId) {
   const id = hexChannelId(channelId);
+  let currentBlock = null;
+  try { currentBlock = await currentBlockNumber(api); } catch {}
   const rec = await api.query.computeChannel.channels(id);
   if (!rec || rec.isNone || rec.isEmpty) {
     const human = typeof rec?.toHuman === 'function' ? rec.toHuman() : rec;
-    if (!human) return { state: 'Missing', raw: null };
+    if (!human) return { state: 'Missing', raw: null, currentBlock, openedAt: null, maxDuration: null };
   }
   const human = rec.toHuman ? rec.toHuman() : rec;
-  if (!human) return { state: 'Missing', raw: null };
-  return { state: normalizeChannelState(human.state) || 'Missing', raw: human };
+  if (!human) return { state: 'Missing', raw: null, currentBlock, openedAt: null, maxDuration: null };
+  const fields = channelFields(rec);
+  return {
+    state: normalizeChannelState(human.state) || 'Missing',
+    raw: human,
+    currentBlock,
+    openedAt: fields.openedAt,
+    maxDuration: fields.maxDuration,
+  };
 }
 
 async function signAndFinalize(api, pair, tx, log) {
@@ -356,15 +419,46 @@ export async function runDurableDirectSession({
   prompt,
   maxFlop,
   maxTokens = TESTNET_DIRECT_MINER.maxTokens,
-  maxDurationSeconds = TESTNET_DIRECT_MINER.maxDurationSeconds,
+  maxDurationBlocks,
+  maxDurationSeconds,
+  durationSpecified = false,
+  indexerUrl,
+  modelHash,
+  precision,
+  listOffers,
+  skipOfferPrecheck = false,
   intentPath,
   verifiedPath,
   log = () => {},
 } = {}) {
   if (!miner || !endpoint || !model) throw new Error('session run 需要 miner、endpoint 與 model。');
+  if (!skipOfferPrecheck) {
+    const { precheckMinerOffers, defaultOfferIndexer } = await import('./session-offers.mjs');
+    const source = indexerUrl || defaultOfferIndexer();
+    if (!source) throw new Error('缺少報價索引（--indexer 或 FLOP_INDEXER_URL）。未送出任何交易。');
+    const precheck = await precheckMinerOffers({
+      api,
+      miner,
+      model,
+      modelHash,
+      precision,
+      indexerUrl: source,
+      maxFlop,
+      listOffers,
+    });
+    log(precheck.message);
+    if (precheck.cheapest?.maxDuration) {
+      log(`報價通道視窗：${precheck.cheapest.maxDuration} 區塊；未指定 --max-duration 時使用官方預設 ${DEFAULT_MAX_DURATION_BLOCKS} 區塊。`);
+    }
+  }
+  let sdkDurationSeconds = durationSpecified ? maxDurationSeconds : undefined;
+  if (durationSpecified && sdkDurationSeconds == null && maxDurationBlocks != null) {
+    const blockMs = BigInt(api.consts.babe.expectedBlockTime.toString());
+    sdkDurationSeconds = blocksToMaxDurationSeconds(maxDurationBlocks, blockMs);
+  }
   const { FlopClient, runDirectSession } = await import('@flop-labs/sdk');
   const client = FlopClient.fromApi(api, pair);
-  const result = await runDirectSession({
+  const session = {
     api: client.api,
     signer: client.signer,
     miner,
@@ -372,7 +466,6 @@ export async function runDurableDirectSession({
     prompt,
     maxFlop: flopToRaw(maxFlop),
     maxTokens,
-    maxDurationSeconds,
     via: 'force',
     endpoint,
     headers: {},
@@ -384,7 +477,10 @@ export async function runDurableDirectSession({
       if (verifiedPath) persistSecretJson(verifiedPath, { receipt, claim });
       log('已把通過驗證的推理輸出與結算證明寫入本機檔（權限 600）。');
     },
-  });
+  };
+  if (sdkDurationSeconds != null) session.maxDurationSeconds = sdkDurationSeconds;
+  if (indexerUrl) session.indexerUrl = indexerUrl;
+  const result = await runDirectSession(session);
   return {
     ok: true,
     reply: result.reply,
@@ -423,7 +519,16 @@ export async function timeoutChannel({ api, pair, channelId, log = () => {} } = 
   if (plan.action !== 'timeout') {
     return { ok: false, submitted: false, channelId: id, ...plan };
   }
-  log(`通道 ${id} 為 Open，將送出一次 timeout。若尚未超過 max-duration，鏈可能會拒絕。`);
+  const readiness = timeoutReadiness({
+    currentBlock: snap.currentBlock,
+    openedAt: snap.openedAt,
+    maxDuration: snap.maxDuration,
+  });
+  if (!readiness.ready) {
+    log(readiness.reason || '尚未超過 openedAt + max-duration 區塊，不送出 timeout。');
+    return { ok: false, submitted: false, channelId: id, ...plan, ...readiness };
+  }
+  log(`通道 ${id} 為 Open，目前區塊已超過 openedAt ${snap.openedAt} + max-duration ${snap.maxDuration} 區塊，將送出一次 timeout。`);
   const result = await signAndFinalize(api, pair, api.tx.computeChannel.timeout(id), log);
   return { ok: true, submitted: true, channelId: id, stateBefore: snap.state, ...result };
 }
