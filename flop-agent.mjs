@@ -29,6 +29,7 @@ import {
 } from './retry.mjs';
 import {
   TESTNET_DIRECT_MINER,
+  DEFAULT_MAX_DURATION_BLOCKS,
   DEFAULT_RPC_REQUEST_TIMEOUT_MS,
   SESSION_INTENT_FILE,
   SESSION_VERIFIED_FILE,
@@ -48,8 +49,10 @@ import {
 import {
   parseFundLoopOptions,
   parseFlopCliJson,
+  describeFaucetLimits,
   runFaucetClaimLoop,
 } from './faucet-claim.mjs';
+import { defaultOfferIndexer } from './session-offers.mjs';
 
 const require = createRequire(import.meta.url);
 const ROOT = dirname(fileURLToPath(import.meta.url));
@@ -90,6 +93,7 @@ const DEVNET = {
   faucetUrl: 'https://faucet.flop.network',
   rpcHttp: 'https://rpc.devnet.flop.network',
   explorerUrl: 'https://explorer.devnet.flop.network',
+  indexerUrl: 'https://explorer.devnet.flop.network',
   explorerTxPath: '/transactions',
   explorerBlockPath: '/blocks',
   explorerAccountPath: '/account',
@@ -108,6 +112,7 @@ const TESTNET = {
   rpcHttp: 'https://testnet.flop.network',
   rpcWs: 'wss://testnet.flop.network',
   explorerUrl: 'https://testnet.flopscan.io',
+  indexerUrl: 'https://mailbox.testnet.flop.network',
   explorerTxPath: '/transactions',
   explorerBlockPath: '/blocks',
   explorerAccountPath: '/account',
@@ -227,12 +232,13 @@ function usage() {
 指令：
   wallet create    在目錄內新建一個 sr25519（SS58 前綴 42）錢包。若已有 keystore 會拒絕另建。
   wallet           顯示現有錢包公開地址（不建立新的）。
-  fund             devnet：向官方匿名水龍頭申請 25 FLOP；testnet：簽名領 10 FLOP（餘額已滿 1 FLOP 或已領過則跳過，避免 24 小時冷卻）。加 --force 可忽略此跳過；再加 --every 5 --max-hours 6 則用同一筆申請每 5 秒重試，直到進佇列／到帳、被拒絕、被限流，或達到時限。
+  fund             devnet：向官方匿名水龍頭申請 25 FLOP；testnet：簽名領 10 FLOP（餘額已滿 1 FLOP 或已領過則跳過，避免 24 小時冷卻）。加 --force 可忽略此跳過；再加 --every 5 --max-hours 6 則按此間隔重試，直到到帳、被拒絕、被限流，或達到時限。佇列已滿／沒送到水龍頭時，等候後改簽較高的新 nonce；結果不明時仍用同一 nonce 對帳。
   enroll           先等到閘道 /health 通過，再簽 challenge 並註冊。已有可用憑證則跳過。不會發推論。
   infer            用已註冊的閘道額度發恰好一次短推論，並等待收據結算。已送出但結果不明時，先查收據，不會盲目重送。加 --via force 則改走錢包直連（同 session run）。
-  session run      對獨立礦工做恰好一次錢包直連付費推理（via=force）。先做 RPC 健康檢查，通過後才開通道；forceOpen 只送一次。
+  session run      對獨立礦工做恰好一次錢包直連付費推理（via=force）。先做 RPC 健康檢查，再用 session offers 讀礦工報價；報價不足或最低押金超過 --max-flop 則中止、不送交易。通過後才開通道；forceOpen 只送一次。
+  session offers   不需要錢包，讀礦工已簽名的現貨報價（官方 listDirectSessionOffers）。
   session expire   若通道停在 PendingAck（礦工未 ack），送一次 expireForceOpen 取回押金。
-  session timeout  若通道已 Open 且超過 max-duration，送一次 timeout 取回押金。
+  session timeout  若通道已 Open 且目前區塊已超過 openedAt + max-duration（單位是區塊），送一次 timeout 取回押金。
   status           顯示餘額、閘道健康、額度（若已註冊）、直連 session 與 voucher。
   all              依序：重用或建立錢包 → 領水 →（devnet：註冊與閘道推論；testnet 無閘道憑證時改為 session run）→ 狀態。暫時失敗會自動重試；直連 forceOpen 不會重試。
   help             顯示這段說明。
@@ -249,12 +255,16 @@ function usage() {
   --model <slug>       推論模型；直連時測試網預設 qwen/qwen3-8b
   --max-flop <數量>    直連押金上限，測試網預設 0.9
   --max-tokens <n>     直連輸出 token 上限，預設 600
-  --max-duration <秒>  直連通道最長時間，預設 1200
+  --max-duration <區塊> 直連通道最長時間，單位是區塊；未指定時用官方預設 3600 區塊（礦工報價視窗）。timeout 在 openedAt + max-duration 區塊之後才有效。
+  --indexer <URL>      簽名報價索引（也可用 FLOP_INDEXER_URL；測試網預設 https://mailbox.testnet.flop.network）
+  --model-hash <0x…>   session offers：直接指定 32 位元組模型雜湊（配合 --precision）
+  --precision <0-5>    session offers：模型精度（FP32=0 … Mixed=5）
   --channel <0x…>      session expire／timeout 要處理的 channel id（預設用本機上次留下的）
   --force              fund：即使餘額已滿 1 FLOP 仍向水龍頭申請
-  --every <秒>         fund：用同一筆簽名申請（同一個 nonce）按此間隔重試；預設 5
+  --every <秒>         fund：按此間隔重試；預設 5。佇列已滿時等候後改簽較高 nonce；結果不明時仍用同一 nonce 對帳。
   --max-hours <小時>   fund：迴圈最長時間，預設 6；到時仍未到帳會停止並保留 nonce
   --status-file <路徑> fund 迴圈把公開狀態寫成 JSON（不含密鑰）
+  --json               session offers：輸出 JSON
 
 
 重試（預設會一直重試暫時失敗，直到成功或 Ctrl-C）：
@@ -280,6 +290,7 @@ function loadNetwork(name) {
       rpcHttp: process.env.FLOP_RPC_HTTP || DEVNET.rpcHttp,
       rpcWs: process.env.FLOP_RPC_WS || DEVNET.rpcWs || null,
       explorerUrl: (process.env.FLOP_EXPLORER_URL || DEVNET.explorerUrl).replace(/\/$/, ''),
+      indexerUrl: (process.env.FLOP_INDEXER_URL || DEVNET.indexerUrl).replace(/\/$/, ''),
       explorerTxPath: process.env.FLOP_EXPLORER_TX_PATH || DEVNET.explorerTxPath,
       explorerBlockPath: process.env.FLOP_EXPLORER_BLOCK_PATH || DEVNET.explorerBlockPath,
       explorerAccountPath: process.env.FLOP_EXPLORER_ACCOUNT_PATH || DEVNET.explorerAccountPath,
@@ -294,6 +305,7 @@ function loadNetwork(name) {
       rpcHttp: process.env.FLOP_RPC_HTTP || TESTNET.rpcHttp,
       rpcWs: process.env.FLOP_RPC_WS || TESTNET.rpcWs,
       explorerUrl: (process.env.FLOP_EXPLORER_URL || TESTNET.explorerUrl).replace(/\/$/, ''),
+      indexerUrl: (process.env.FLOP_INDEXER_URL || TESTNET.indexerUrl).replace(/\/$/, ''),
       explorerTxPath: process.env.FLOP_EXPLORER_TX_PATH || TESTNET.explorerTxPath,
       explorerBlockPath: process.env.FLOP_EXPLORER_BLOCK_PATH || TESTNET.explorerBlockPath,
       explorerAccountPath: process.env.FLOP_EXPLORER_ACCOUNT_PATH || TESTNET.explorerAccountPath,
@@ -877,7 +889,7 @@ async function cmdFundTestnetLoop(ctx, info, loop, { balanceBefore } = {}) {
   const password = readPassword(ctx);
   const startedAt = nowTaipei();
   const startedMs = Date.now();
-  log(`開始強制領水迴圈：每 ${loop.everySeconds} 秒用同一筆簽名申請重試，最長 ${loop.maxHours} 小時。佇列未收到申請時會重用同一個 nonce；只有水龍頭明確說 nonce 已過期／無效／過期作廢時才會另簽一筆。若已進入佇列或結果不明，只對帳、不再另簽。遇到到帳、額度／冷卻／資格拒絕、HTTP 429 或封鎖／濫用回覆會立刻停止；若有 Retry-After 會至少等那麼久。`);
+  log(`開始強制領水迴圈：每 ${loop.everySeconds} 秒用同一筆簽名申請重試，最長 ${loop.maxHours} 小時。同一時間只會有一筆申請。佇列已滿或申請沒送到水龍頭（faucet_busy）時，等候後改簽較高的新 nonce；結果不明或已進入佇列時，只用同一個 nonce 對帳，不會另簽。遇到到帳、額度／冷卻／資格拒絕、HTTP 429 或封鎖／濫用回覆會立刻停止；若有 Retry-After 會至少等那麼久。`);
   if (loop.statusFile) log(`公開狀態檔：${resolve(loop.statusFile)}`);
 
   const status = {
@@ -924,7 +936,7 @@ async function cmdFundTestnetLoop(ctx, info, loop, { balanceBefore } = {}) {
     submitClaim: (nonce) => submitTestnetFaucetClaim(ctx, password, nonce),
     onAttempt: async ({ attempt, nonce, submittedNonce, rotated, phase, classification: cls, elapsedMs }) => {
       const shortMsg = String(cls.msg || cls.code || cls.reason || '').slice(0, 280);
-      log(`第 ${attempt} 次（nonce ${submittedNonce}）${rotated ? `；水龍頭表示此 nonce 無效，改簽 ${nonce}` : ''}：kind=${cls.kind} http=${cls.http || '-'} code=${cls.code || '-'} tx=${cls.txHash || '-'} ${shortMsg}`);
+      log(`第 ${attempt} 次（nonce ${submittedNonce}）${rotated ? (cls.kind === 'did_not_reach' ? `；申請可能沒進佇列且 nonce 可能已用掉，等候後改簽較高的 ${nonce}` : `；水龍頭表示此 nonce 無效，改簽 ${nonce}`) : ''}：kind=${cls.kind} http=${cls.http || '-'} code=${cls.code || '-'} tx=${cls.txHash || '-'} ${shortMsg}`);
       if (cls.retryAfterMs) log(`回覆要求至少再等 ${Math.ceil(cls.retryAfterMs / 1000)} 秒（Retry-After），不會提早重試。`);
       Object.assign(status, {
         updatedAt: nowTaipei(),
@@ -1031,6 +1043,14 @@ async function cmdFundTestnet(ctx, flags = {}) {
   const loop = parseFundLoopOptions(flags);
   log(`準備為 ${info.address} 向測試網水龍頭領 10 FLOP（簽名領取，每個錢包每 24 小時一次）。`);
   log(`帳戶頁：${explorerAccountUrl(ctx.net, info.address)}`);
+  try {
+    const limitsUrl = `${ctx.net.faucetUrl.replace(/\/$/, '')}/limits`;
+    const limits = await http('GET', limitsUrl, { timeoutMs: 20_000 });
+    if (limits.ok && limits.json) {
+      const hint = describeFaucetLimits(limits.json);
+      if (hint.message) log(`水龍頭規則：${hint.message}`);
+    }
+  } catch {}
 
   const acc = await explorerAccount(ctx.net, info.address);
   let balanceBefore = null;
@@ -1136,6 +1156,8 @@ async function cmdFund(ctx, flags = {}) {
     if (limits.ok && limits.json) {
       const st = limits.json.faucet?.status || limits.json.status;
       log(`水龍頭 limits：status=${st ?? '未知'}`);
+      const hint = describeFaucetLimits(limits.json);
+      if (hint.message) log(`水龍頭規則：${hint.message}`);
       if (st && st !== 'open') {
         throw new RetryableError(`水龍頭目前不是 open（${st}），等候後再試。`, { retryAfterMs: extractRetryAfterMs(limits) });
       }
@@ -1627,23 +1649,44 @@ async function cmdInfer(ctx, flags) {
 }
 
 
-function resolveDirectMiner(ctx, flags) {
+function resolveOfferIndexer(ctx, flags) {
+  const raw = (typeof flags.indexer === 'string' && flags.indexer)
+    || process.env.FLOP_INDEXER_URL
+    || ctx?.net?.indexerUrl
+    || defaultOfferIndexer(ctx?.net?.network);
+  return raw ? String(raw).replace(/\/$/, '') : null;
+}
+
+function resolveDirectMiner(ctx, flags, { requireEndpoint = true } = {}) {
   const defaults = ctx.net.network === 'testnet' ? TESTNET_DIRECT_MINER : null;
   const miner = (typeof flags.miner === 'string' && flags.miner) || process.env.FLOP_MINER || defaults?.miner || null;
   const endpoint = (typeof flags.endpoint === 'string' && flags.endpoint) || process.env.FLOP_MINER_ENDPOINT || defaults?.endpoint || null;
   const model = (typeof flags.model === 'string' && flags.model) || process.env.FLOP_MODEL || defaults?.model || null;
+  const modelHash = (typeof flags['model-hash'] === 'string' && flags['model-hash']) || process.env.FLOP_MODEL_HASH || null;
+  const precision = flags.precision != null && flags.precision !== true ? flags.precision : (process.env.FLOP_PRECISION || null);
   const maxFlop = (typeof flags['max-flop'] === 'string' && flags['max-flop']) || process.env.FLOP_MAX_FLOP || defaults?.maxFlop || '0.9';
   const maxTokens = Number(flags['max-tokens'] || process.env.FLOP_MAX_TOKENS || defaults?.maxTokens || 600);
-  const maxDurationSeconds = Number(flags['max-duration'] || process.env.FLOP_MAX_DURATION || defaults?.maxDurationSeconds || 1200);
+  const durationRaw = flags['max-duration'] || process.env.FLOP_MAX_DURATION;
+  const durationSpecified = durationRaw != null && durationRaw !== '' && durationRaw !== true;
+  const maxDurationBlocks = durationSpecified
+    ? Number(durationRaw)
+    : (defaults?.maxDurationBlocks || DEFAULT_MAX_DURATION_BLOCKS);
+  if (durationSpecified && (!Number.isSafeInteger(maxDurationBlocks) || maxDurationBlocks <= 0)) {
+    fail('--max-duration 必須是正整數，單位是區塊。', 7);
+  }
+  const indexerUrl = resolveOfferIndexer(ctx, flags);
   const missing = [
     !miner && '--miner 或 FLOP_MINER',
-    !endpoint && '--endpoint 或 FLOP_MINER_ENDPOINT',
-    !model && '--model 或 FLOP_MODEL',
+    requireEndpoint && !endpoint && '--endpoint 或 FLOP_MINER_ENDPOINT',
+    !model && !modelHash && '--model、--model-hash 或 FLOP_MODEL',
   ].filter(Boolean);
   if (missing.length) {
     fail(`錢包直連推論需要指定礦工參數：${missing.join('、')}。測試網已內建 2026-12-01 驗證可用的 tensormesh 礦工，見 README。`, 7);
   }
-  return { miner, endpoint, model, maxFlop, maxTokens, maxDurationSeconds };
+  return {
+    miner, endpoint, model, modelHash, precision, maxFlop, maxTokens,
+    maxDurationBlocks, durationSpecified, indexerUrl,
+  };
 }
 
 function resolveRpcWs(net) {
@@ -1676,9 +1719,70 @@ function resolveChannelId(ctx, flags) {
 async function cmdSession(ctx, sub, flags) {
   const action = sub || 'run';
   if (action === 'run') return cmdSessionRun(ctx, flags);
+  if (action === 'offers') return cmdSessionOffers(ctx, flags);
   if (action === 'expire') return cmdSessionExpire(ctx, flags);
   if (action === 'timeout') return cmdSessionTimeout(ctx, flags);
-  fail(`未知的 session 子指令：${action}。可用 run、expire、timeout。`, 1);
+  fail(`未知的 session 子指令：${action}。可用 run、offers、expire、timeout。`, 1);
+}
+
+async function cmdSessionOffers(ctx, flags) {
+  const miner = resolveDirectMiner(ctx, flags, { requireEndpoint: false });
+  const indexerUrl = miner.indexerUrl;
+  if (!indexerUrl) fail('缺少報價索引。請用 --indexer 或 FLOP_INDEXER_URL 指定。', 7);
+  if (!ctx.net.rpcWs && !process.env.FLOP_RPC_WS) fail('這個網路沒有內建 RPC WebSocket。測試網請加 --network testnet。', 8);
+  const asJson = Boolean(flags.json);
+  const say = (m) => { if (!asJson) log(m); };
+  say('這是唯讀查詢：不會簽名、不會開通道、也不會花錢。');
+  say(`礦工：${miner.miner}`);
+  say(`模型：${miner.modelHash || miner.model}，押金上限 ${miner.maxFlop} FLOP`);
+  say(`報價索引：${indexerUrl}`);
+  let api;
+  try {
+    api = await connectDurableApi(ctx);
+    const { listVerifiedSpotOffers } = await import('./session-offers.mjs');
+    const result = await listVerifiedSpotOffers({
+      api,
+      miner: miner.miner,
+      model: miner.model,
+      modelHash: miner.modelHash,
+      precision: miner.precision,
+      indexerUrl,
+      maxFlop: miner.maxFlop,
+    });
+    if (asJson) {
+      console.log(JSON.stringify(redact({
+        ok: result.ok,
+        code: result.code,
+        requiredFlop: result.requiredFlop,
+        maxFlop: result.maxFlopFlop,
+        message: result.message,
+        identity: result.identity && {
+          registryModel: result.identity.registryModel,
+          modelHashHex: result.identity.modelHashHex,
+          precision: result.identity.precision,
+          precisionName: result.identity.precisionName,
+        },
+        finalizedBlock: result.finalizedBlock,
+        indexerUrl: result.indexerUrl,
+        offers: result.offers,
+      }), null, 2));
+    } else {
+      log(result.message);
+      if (result.identity) {
+        log(`模型身分：${result.identity.registryModel || miner.model}，hash=${result.identity.modelHashHex}，precision=${result.identity.precisionName}（${result.identity.precision}）`);
+      }
+      if (result.finalizedBlock) log(`已定案區塊：${result.finalizedBlock}`);
+      const rows = result.offers || [];
+      log(`有效未使用報價：${rows.length} 筆`);
+      for (const row of rows.slice(0, 8)) {
+        log(`  最低押金 ${row.minEscrowFlop} FLOP，max-duration ${row.maxDuration} 區塊，expiry ${row.expiry}，nonce ${row.nonce}`);
+      }
+    }
+    if (!result.ok) process.exitCode = 2;
+    return result;
+  } finally {
+    if (api) await api.disconnect().catch(() => {});
+  }
 }
 
 async function cmdSessionRun(ctx, flags) {
@@ -1694,8 +1798,11 @@ async function cmdSessionRun(ctx, flags) {
   log(`帳戶頁：${explorerAccountUrl(ctx.net, info.address)}`);
   log(`礦工：${miner.miner}`);
   log(`端點：${miner.endpoint}`);
-  log(`模型：${miner.model}，押金上限 ${miner.maxFlop} FLOP，max-tokens=${miner.maxTokens}，max-duration=${miner.maxDurationSeconds}s`);
-  log('會先做 RPC 健康檢查：連續 3 次回應都在 15 秒內才開通道；等滿約 30 分鐘沒過就停止，不會花錢。forceOpen 只會送出一次。');
+  const durationNote = miner.durationSpecified
+    ? `${miner.maxDurationBlocks} 區塊（已指定）`
+    : `${DEFAULT_MAX_DURATION_BLOCKS} 區塊（官方預設，礦工報價視窗）`;
+  log(`模型：${miner.model}，押金上限 ${miner.maxFlop} FLOP，max-tokens=${miner.maxTokens}，max-duration=${durationNote}`);
+  log('會先做 RPC 健康檢查：連續 3 次回應都在 15 秒內才開通道；等滿約 30 分鐘沒過就停止，不會花錢。通過後會先讀礦工報價，最低押金超過上限或沒有報價就中止，不送交易。forceOpen 只會送出一次。');
 
   const health = await waitForRpcHealth({
     rpcHttp: ctx.net.rpcHttp,
@@ -1846,10 +1953,15 @@ async function main() {
   const cmd = parsed._[0];
   const sub = parsed._[1];
   const net = loadNetwork(parsed.flags.network);
-  const ctx = pathsFromFlags(parsed.flags, net);
+  const needsWalletDir = !(cmd === 'session' && sub === 'offers');
+  const ctx = needsWalletDir
+    ? pathsFromFlags(parsed.flags, net)
+    : { dir: null, keystore: null, passwordFile: null, gatewayKey: null, legacyKey: null, stateFile: null, net };
   ctx.net = net;
 
-  log(`FLOP agent｜網路=${net.network}｜目錄=${ctx.dir}`);
+  log(ctx.dir
+    ? `FLOP agent｜網路=${net.network}｜目錄=${ctx.dir}`
+    : `FLOP agent｜網路=${net.network}｜session offers（不需要錢包目錄）`);
   if (['fund', 'enroll', 'infer', 'all'].includes(cmd) && String(parsed.flags.via || '') !== 'force' && cmd !== 'session') logRetrySettings();
 
   switch (cmd) {

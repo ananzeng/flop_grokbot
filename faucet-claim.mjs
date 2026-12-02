@@ -96,6 +96,19 @@ function blobOf(json) {
     .join(' ');
 }
 
+export function describeFaucetLimits(json) {
+  const agent = json?.faucet?.agent || json?.agent || null;
+  const minimumRefillSpendFlop = agent?.minimumRefillSpendFlop ?? json?.minimumRefillSpendFlop ?? null;
+  const refillFlop = agent?.refillFlop ?? null;
+  const rolling24HourCapFlop = agent?.rolling24HourCapFlop ?? null;
+  let message = null;
+  if (minimumRefillSpendFlop != null && minimumRefillSpendFlop !== '') {
+    const refill = refillFlop != null ? `${refillFlop} FLOP` : '10 FLOP';
+    message = `要領每日 refill（${refill}），此錢包至少要先花過 ${minimumRefillSpendFlop} FLOP（minimumRefillSpendFlop）。`;
+  }
+  return { minimumRefillSpendFlop, refillFlop, rolling24HourCapFlop, message };
+}
+
 export function classifyFaucetClaim(json, httpStatus, extras = {}) {
   const code = json?.code || json?.reason || (typeof json?.error === 'string' ? json.error : null) || null;
   const http = Number(json?.status || httpStatus || 0) || 0;
@@ -129,7 +142,9 @@ export function classifyFaucetClaim(json, httpStatus, extras = {}) {
   }
 
   if (DID_NOT_REACH_RE.test(blob) || extras.didNotReach) {
-    return { ...base, kind: 'did_not_reach', stop: false, reuseNonce: true, freshNonce: false };
+    // CLI 0.10.5+: faucet_busy / "did not reach the faucet" is FAUCET_REFUSED and
+    // may already have consumed this nonce, so the next try signs a higher one.
+    return { ...base, kind: 'did_not_reach', stop: false, reuseNonce: false, freshNonce: true };
   }
 
   if (http === 202 || (json?.ok === true && !txHash) || (QUEUED_RE.test(blob) && !DID_NOT_REACH_RE.test(blob))) {
@@ -170,9 +185,28 @@ export function waitMsForAttempt({ everyMs = 0, retryAfterMs = 0, remainingMs = 
   return Math.max(0, Math.min(need, Math.max(0, remaining)));
 }
 
+export function nextHigherNonce(currentNonce, proposed) {
+  const current = String(currentNonce);
+  const cand = proposed == null || proposed === '' ? null : String(proposed);
+  try {
+    const cur = BigInt(current);
+    let next;
+    if (cand != null) {
+      try { next = BigInt(cand); }
+      catch { next = cur + 1n; }
+    } else {
+      next = cur + 1n;
+    }
+    return String(next > cur ? next : cur + 1n);
+  } catch {
+    return cand != null && cand !== current ? cand : `${current}-next`;
+  }
+}
+
 export function decideNonce(currentNonce, classification, newNonceFn) {
   if (classification?.freshNonce) {
-    return { nonce: String(newNonceFn()), rotated: true };
+    const proposed = typeof newNonceFn === 'function' ? newNonceFn() : newNonceFn;
+    return { nonce: nextHigherNonce(currentNonce, proposed), rotated: true };
   }
   return { nonce: String(currentNonce), rotated: false };
 }
