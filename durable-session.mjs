@@ -143,6 +143,48 @@ export function loadRpcHealthConfig(env = process.env) {
   };
 }
 
+export async function probeRpcHeaderWs(rpcWs, {
+  timeoutMs = DEFAULT_RPC_HEALTH.requestTimeoutMs,
+  now = Date.now,
+} = {}) {
+  if (!rpcWs) return { ok: false, ms: 0, head: null };
+  const t0 = now();
+  const { default: WebSocket } = await import('ws');
+  return new Promise((resolve) => {
+    let done = false;
+    let ws;
+    const finish = (ok, extra = {}) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { ws?.close(); } catch {}
+      resolve({ ok, ms: now() - t0, ...extra });
+    };
+    const timer = setTimeout(() => finish(false, { head: null, error: 'timeout' }), timeoutMs);
+    try {
+      ws = new WebSocket(rpcWs);
+    } catch (err) {
+      finish(false, { head: null, error: String(err?.message || err) });
+      return;
+    }
+    ws.on('open', () => {
+      ws.send(JSON.stringify({ id: 1, jsonrpc: '2.0', method: 'chain_getHeader', params: [] }));
+    });
+    ws.on('message', (data) => {
+      try {
+        const j = JSON.parse(data.toString());
+        const raw = j?.result?.number;
+        const head = raw != null ? parseInt(raw, 16) : null;
+        const ok = Number.isFinite(head) && head >= 0;
+        finish(ok, { head: ok ? head : null });
+      } catch {
+        finish(false, { head: null, error: 'bad json' });
+      }
+    });
+    ws.on('error', () => finish(false, { head: null }));
+  });
+}
+
 export async function probeRpcHeader(rpcHttp, {
   timeoutMs = DEFAULT_RPC_HEALTH.requestTimeoutMs,
   fetchImpl = fetch,
@@ -172,19 +214,24 @@ export async function probeRpcHeader(rpcHttp, {
  */
 export async function waitForRpcHealth({
   rpcHttp,
+  rpcWs,
   config = DEFAULT_RPC_HEALTH,
   fetchImpl = fetch,
   sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
   now = Date.now,
   log = () => {},
 } = {}) {
-  if (!rpcHttp) throw new Error('缺少 RPC HTTP 端點，無法做健康檢查。');
+  if (!rpcHttp && !rpcWs) throw new Error('缺少 RPC HTTP 或 WebSocket 端點，無法做健康檢查。');
   const cfg = { ...DEFAULT_RPC_HEALTH, ...config };
   const deadline = now() + cfg.giveUpMs;
   let good = 0;
   const probes = [];
+  const useWs = Boolean(rpcWs);
+  if (useWs) log(`RPC 健康檢查走官方 WebSocket ${rpcWs}（HTTP JSON-RPC 若無回應則改走同一官方 RPC 的 WSS）。`);
   while (good < cfg.need) {
-    const q = await probeRpcHeader(rpcHttp, { timeoutMs: cfg.requestTimeoutMs, fetchImpl, now });
+    const q = useWs
+      ? await probeRpcHeaderWs(rpcWs, { timeoutMs: cfg.requestTimeoutMs, now })
+      : await probeRpcHeader(rpcHttp, { timeoutMs: cfg.requestTimeoutMs, fetchImpl, now });
     const fast = q.ok && q.ms < cfg.maxMs;
     probes.push({ ...q, fast, at: now() });
     if (fast) {

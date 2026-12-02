@@ -45,6 +45,11 @@ import {
   readSecretJson,
   snapshotChannel,
 } from './durable-session.mjs';
+import {
+  parseFundLoopOptions,
+  parseFlopCliJson,
+  runFaucetClaimLoop,
+} from './faucet-claim.mjs';
 
 const require = createRequire(import.meta.url);
 const ROOT = dirname(fileURLToPath(import.meta.url));
@@ -222,7 +227,7 @@ function usage() {
 指令：
   wallet create    在目錄內新建一個 sr25519（SS58 前綴 42）錢包。若已有 keystore 會拒絕另建。
   wallet           顯示現有錢包公開地址（不建立新的）。
-  fund             devnet：向官方匿名水龍頭申請 25 FLOP；testnet：簽名領 10 FLOP（餘額已滿 1 FLOP 或已領過則跳過，避免 24 小時冷卻）。
+  fund             devnet：向官方匿名水龍頭申請 25 FLOP；testnet：簽名領 10 FLOP（餘額已滿 1 FLOP 或已領過則跳過，避免 24 小時冷卻）。加 --force 可忽略此跳過；再加 --every 5 --max-hours 6 則用同一筆申請每 5 秒重試，直到進佇列／到帳、被拒絕、被限流，或達到時限。
   enroll           先等到閘道 /health 通過，再簽 challenge 並註冊。已有可用憑證則跳過。不會發推論。
   infer            用已註冊的閘道額度發恰好一次短推論，並等待收據結算。已送出但結果不明時，先查收據，不會盲目重送。加 --via force 則改走錢包直連（同 session run）。
   session run      對獨立礦工做恰好一次錢包直連付費推理（via=force）。先做 RPC 健康檢查，通過後才開通道；forceOpen 只送一次。
@@ -246,6 +251,11 @@ function usage() {
   --max-tokens <n>     直連輸出 token 上限，預設 600
   --max-duration <秒>  直連通道最長時間，預設 1200
   --channel <0x…>      session expire／timeout 要處理的 channel id（預設用本機上次留下的）
+  --force              fund：即使餘額已滿 1 FLOP 仍向水龍頭申請
+  --every <秒>         fund：用同一筆簽名申請（同一個 nonce）按此間隔重試；預設 5
+  --max-hours <小時>   fund：迴圈最長時間，預設 6；到時仍未到帳會停止並保留 nonce
+  --status-file <路徑> fund 迴圈把公開狀態寫成 JSON（不含密鑰）
+
 
 重試（預設會一直重試暫時失敗，直到成功或 Ctrl-C）：
   RETRY_MAX=0          最多重試次數，0 或不設表示不限次數
@@ -379,12 +389,15 @@ function flopBin() {
   fail(`找不到 @flop-labs/cli。請先在 ${ROOT} 執行 npm install（需要 0.7.2 或更新）。`, 7);
 }
 
-function runFlop(args, { env = {}, secretLog } = {}) {
+function runFlop(args, { env = {}, secretLog, timeout } = {}) {
   const bin = flopBin();
   const res = spawnSync(bin, args, {
     encoding: 'utf8',
     env: { ...process.env, ...env },
     cwd: ROOT,
+    timeout: timeout || undefined,
+    maxBuffer: 8 * 1024 * 1024,
+    killSignal: 'SIGTERM',
   });
   if (secretLog) {
     writeSecretFile(secretLog, `exit=${res.status}\nstdout:\n${res.stdout || ''}\nstderr:\n${res.stderr || ''}\n`);
@@ -833,20 +846,210 @@ async function cmdStatus(ctx, { quietHealth = false } = {}) {
 // to reconcile it (the faucet never pays twice for one nonce); a new nonce is used only after
 // the previous claim reached a final result. 429 daily_cap responses are not a payment, so we
 // wait the server's retry_after and try again a bounded number of times (FAUCET_MAX_ATTEMPTS).
-async function cmdFundTestnet(ctx) {
+function submitTestnetFaucetClaim(ctx, password, nonce) {
+  const res = runFlop([
+    '--offline', '--network', 'testnet', '--keystore', ctx.keystore, '--password-env', 'FLOP_KEY_PASSWORD',
+    '--json', 'faucet', 'request', '--nonce', String(nonce),
+  ], { env: { FLOP_KEY_PASSWORD: password }, timeout: 180_000 });
+  const timedOut = Boolean(res.error && /TIMEOUT/i.test(String(res.error.code || res.error.message || res.error)))
+    || res.signal === 'SIGTERM';
+  const json = parseFlopCliJson(res.stdout, res.stderr);
+  return {
+    status: (json && json.status) || res.status || (timedOut ? 0 : 0),
+    json,
+    parseError: !json,
+    timeout: timedOut,
+    error: timedOut
+      ? 'CLI 等候逾時，尚未解析到確定結果'
+      : (res.error ? String(res.error.message || res.error) : (!json ? `無法解析水龍頭回覆（CLI 結束碼 ${res.status}）` : null)),
+  };
+}
+
+function writeFundStatusFile(path, payload) {
+  if (!path) return;
+  const resolved = resolve(path);
+  const dir = dirname(resolved);
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o755 });
+  writePublicFile(resolved, redact(payload));
+}
+
+async function cmdFundTestnetLoop(ctx, info, loop, { balanceBefore } = {}) {
+  const password = readPassword(ctx);
+  const startedAt = nowTaipei();
+  const startedMs = Date.now();
+  log(`開始強制領水迴圈：每 ${loop.everySeconds} 秒用同一筆簽名申請重試，最長 ${loop.maxHours} 小時。佇列未收到申請時會重用同一個 nonce；只有水龍頭明確說 nonce 已過期／無效／過期作廢時才會另簽一筆。若已進入佇列或結果不明，只對帳、不再另簽。遇到到帳、額度／冷卻／資格拒絕、HTTP 429 或封鎖／濫用回覆會立刻停止；若有 Retry-After 會至少等那麼久。`);
+  if (loop.statusFile) log(`公開狀態檔：${resolve(loop.statusFile)}`);
+
+  const status = {
+    startedAt,
+    updatedAt: startedAt,
+    address: info.address,
+    network: 'testnet',
+    everySeconds: loop.everySeconds,
+    maxHours: loop.maxHours,
+    phase: 'submitting',
+    attempts: 0,
+    nonce: null,
+    lastKind: null,
+    lastHttp: null,
+    lastCode: null,
+    lastMessage: null,
+    stopReason: null,
+    txHash: null,
+    txUrl: null,
+    amount: null,
+    balanceBefore,
+    balanceAfter: null,
+    elapsedSeconds: 0,
+  };
+  writeFundStatusFile(loop.statusFile, status);
+
+  const result = await runFaucetClaimLoop({
+    everyMs: loop.everyMs,
+    maxMs: loop.maxMs,
+    signal: getAbortSignal(),
+    sleepFn: (ms, signal) => sleepWithAbort(ms, signal || getAbortSignal()),
+    newNonce: () => String(Date.now()),
+    loadNonce: () => {
+      const st = loadState(ctx.stateFile);
+      return st.pendingFaucetNonce || null;
+    },
+    saveNonce: (nonce) => {
+      saveState(ctx.stateFile, {
+        address: info.address,
+        network: 'testnet',
+        pendingFaucetNonce: nonce,
+      });
+    },
+    submitClaim: (nonce) => submitTestnetFaucetClaim(ctx, password, nonce),
+    onAttempt: async ({ attempt, nonce, submittedNonce, rotated, phase, classification: cls, elapsedMs }) => {
+      const shortMsg = String(cls.msg || cls.code || cls.reason || '').slice(0, 280);
+      log(`第 ${attempt} 次（nonce ${submittedNonce}）${rotated ? `；水龍頭表示此 nonce 無效，改簽 ${nonce}` : ''}：kind=${cls.kind} http=${cls.http || '-'} code=${cls.code || '-'} tx=${cls.txHash || '-'} ${shortMsg}`);
+      if (cls.retryAfterMs) log(`回覆要求至少再等 ${Math.ceil(cls.retryAfterMs / 1000)} 秒（Retry-After），不會提早重試。`);
+      Object.assign(status, {
+        updatedAt: nowTaipei(),
+        attempts: attempt,
+        nonce,
+        phase,
+        lastKind: cls.kind,
+        lastHttp: cls.http || null,
+        lastCode: cls.code || cls.reason || null,
+        lastMessage: shortMsg || null,
+        txHash: cls.txHash || status.txHash,
+        txUrl: cls.txHash ? explorerTxUrl(ctx.net, cls.txHash) : status.txUrl,
+        amount: cls.amount ?? status.amount,
+        elapsedSeconds: Math.round(elapsedMs / 1000),
+      });
+      writeFundStatusFile(loop.statusFile, status);
+    },
+  });
+
+  status.updatedAt = nowTaipei();
+  status.attempts = result.attempts;
+  status.nonce = result.nonce;
+  status.phase = result.phase;
+  status.stopReason = result.stopReason;
+  status.txHash = result.txHash;
+  status.txUrl = result.txHash ? explorerTxUrl(ctx.net, result.txHash) : null;
+  status.amount = result.amount;
+  status.elapsedSeconds = Math.round(result.elapsedMs / 1000);
+  status.paid = result.paid;
+
+  if (result.paid) {
+    saveState(ctx.stateFile, {
+      address: info.address,
+      network: 'testnet',
+      lastFaucetTx: result.txHash,
+      pendingFaucetNonce: null,
+      lastFaucetNonce: result.nonce,
+    });
+    if (result.last) writePublicFile(join(ctx.dir, 'public-faucet.json'), redact(result.last));
+    log(`水龍頭回覆已到帳：amount=${result.amount ?? 'n/a'}，tx=${result.txHash || 'n/a'}，共嘗試 ${result.attempts} 次。`);
+    await confirmFaucet(ctx, info, result.txHash);
+  } else if (result.stopReason === 'rate_limited') {
+    saveState(ctx.stateFile, {
+      address: info.address,
+      network: 'testnet',
+      pendingFaucetNonce: result.nonce,
+      lastFailedFaucetNonce: result.nonce,
+    });
+    log(`已停止：遇到 HTTP 429 或限流／封鎖／濫用回覆（kind=${result.last?.kind} code=${result.last?.code || '-'}）。同一個 nonce ${result.nonce} 已保留，不會改簽或繞過限制。共嘗試 ${result.attempts} 次。`);
+  } else if (result.stopReason === 'refused') {
+    saveState(ctx.stateFile, {
+      address: info.address,
+      network: 'testnet',
+      pendingFaucetNonce: null,
+      lastFailedFaucetNonce: result.nonce,
+      lastReconciledFaucetNonce: result.nonce,
+    });
+    log(`已停止：水龍頭明確拒絕（額度／冷卻／資格，kind=${result.last?.kind} code=${result.last?.code || '-'}）。共嘗試 ${result.attempts} 次。`);
+  } else if (result.stopReason === 'max_hours') {
+    saveState(ctx.stateFile, {
+      address: info.address,
+      network: 'testnet',
+      pendingFaucetNonce: result.nonce,
+    });
+    log(`已達 ${loop.maxHours} 小時時限，停止重試並保留 nonce ${result.nonce}，之後可用同一個 nonce 對帳。共嘗試 ${result.attempts} 次。`);
+  } else if (result.stopReason === 'aborted') {
+    saveState(ctx.stateFile, {
+      address: info.address,
+      network: 'testnet',
+      pendingFaucetNonce: result.nonce,
+    });
+    log(`已中止。nonce ${result.nonce} 已保留，之後會用同一筆對帳。共嘗試 ${result.attempts} 次。`);
+  } else {
+    saveState(ctx.stateFile, {
+      address: info.address,
+      network: 'testnet',
+      pendingFaucetNonce: result.nonce,
+    });
+    log(`領水迴圈結束：reason=${result.stopReason}，nonce ${result.nonce}，共嘗試 ${result.attempts} 次。`);
+  }
+
+  const accAfter = await explorerAccount(ctx.net, info.address);
+  if (accAfter.ok && accAfter.json) {
+    const raw = flopFromRaw(accAfter.json.balance ?? accAfter.json.free);
+    status.balanceAfter = Number(raw);
+    log(`結束時餘額：${raw} FLOP`);
+  }
+  writeFundStatusFile(loop.statusFile, status);
+  return {
+    skipped: false,
+    loop: true,
+    paid: result.paid,
+    stopReason: result.stopReason,
+    attempts: result.attempts,
+    txHash: result.txHash,
+    address: info.address,
+    nonce: result.nonce,
+    balance: status.balanceAfter,
+  };
+}
+
+async function cmdFundTestnet(ctx, flags = {}) {
   const info = requireWallet(ctx);
+  const loop = parseFundLoopOptions(flags);
   log(`準備為 ${info.address} 向測試網水龍頭領 10 FLOP（簽名領取，每個錢包每 24 小時一次）。`);
   log(`帳戶頁：${explorerAccountUrl(ctx.net, info.address)}`);
 
   const acc = await explorerAccount(ctx.net, info.address);
+  let balanceBefore = null;
   if (acc.ok && acc.json) {
     const raw = flopFromRaw(acc.json.balance ?? acc.json.free);
+    balanceBefore = Number(raw);
     log(`領取前餘額：${raw} FLOP`);
-    if (Number(raw) >= 1) {
-      log('餘額已達 1 FLOP，不再向水龍頭申請，以免占用 24 小時額度。');
+    if (!loop.force && Number(raw) >= 1) {
+      log('餘額已達 1 FLOP，不再向水龍頭申請，以免占用 24 小時額度。若要強制領取，請加 --force。');
       const st = loadState(ctx.stateFile);
       return { skipped: true, balance: Number(raw), address: info.address, txHash: st.lastFaucetTx || null };
     }
+    if (loop.force && Number(raw) >= 1) {
+      log('已加 --force，忽略「餘額已滿 1 FLOP 則跳過」規則，繼續申請。');
+    }
+  }
+
+  if (loop.looping) {
+    return cmdFundTestnetLoop(ctx, info, loop, { balanceBefore });
   }
 
   const password = readPassword(ctx);
@@ -893,8 +1096,8 @@ async function cmdFundTestnet(ctx) {
   }
 }
 
-async function cmdFund(ctx) {
-  if (ctx.net.network === 'testnet') return cmdFundTestnet(ctx);
+async function cmdFund(ctx, flags = {}) {
+  if (ctx.net.network === 'testnet') return cmdFundTestnet(ctx, flags);
   const info = requireWallet(ctx);
   log(`準備為 ${info.address} 申請測試 FLOP。`);
   log(`帳戶頁：${explorerAccountUrl(ctx.net, info.address)}`);
@@ -1496,6 +1699,7 @@ async function cmdSessionRun(ctx, flags) {
 
   const health = await waitForRpcHealth({
     rpcHttp: ctx.net.rpcHttp,
+    rpcWs: resolveRpcWs(ctx.net),
     config: loadRpcHealthConfig(process.env),
     log: (m) => log(m),
   });
@@ -1653,7 +1857,7 @@ async function main() {
       await cmdWallet(ctx, sub || 'show');
       break;
     case 'fund':
-      await cmdFund(ctx);
+      await cmdFund(ctx, parsed.flags);
       break;
     case 'enroll':
       await cmdEnroll(ctx);
