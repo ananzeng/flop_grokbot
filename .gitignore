@@ -11,3 +11,14 @@ devnet-gateway-key
 .session-intent.json
 .session-verified.json
 .session-intent.prev.json
+
+# Local secrets and runtime state written by the CLI
+.env
+.env.*
+!.env.example
+config.env
+flop-agent-state.json
+public.json
+public-*.json
+last-request-id.txt
+faucet-loop-status.json
