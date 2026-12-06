@@ -2,6 +2,7 @@
   "name": "flop-agent",
   "version": "1.7.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "FLOP Devnet/Testnet agent helper: wallet, faucet (signed testnet claim), gateway enrollment, one inference, durable wallet-direct session, signed offer precheck, settlement status",
   "bin": {
