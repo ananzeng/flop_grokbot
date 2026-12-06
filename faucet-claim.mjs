@@ -14,6 +14,11 @@ const REFUSED_RE = /cooldown|ineligible|not eligible|spend required|already clai
 
 export const DEFAULT_EVERY_SECONDS = 5;
 export const DEFAULT_MAX_HOURS = 6;
+/** Default interval for in-flight submit watchdog logs. */
+export const DEFAULT_WATCHDOG_MS = 30_000;
+/** After aborting a stuck submit, wait this long for the child to exit. */
+export const DEFAULT_SUBMIT_KILL_GRACE_MS = 5_000;
+const defaultNowMs = () => Date.now();
 
 export function truthyFlag(value) {
   if (value === true || value === '') return true;
@@ -213,23 +218,32 @@ export function decideNonce(currentNonce, classification, newNonceFn) {
 
 /**
  * Drive one signed claim until paid, refused, rate-limited, aborted, or the time cap.
- * submitClaim(nonce) must return { json, status, headers, error, timeout, parseError }.
+ * submitClaim(nonce, { signal, timeoutMs }) must return
+ * { json, status, headers, error, timeout, parseError }.
+ * Each submit is raced against the remaining --max-hours budget; a stuck claim
+ * is aborted and the loop stops with stopReason "max_time".
  */
 export async function runFaucetClaimLoop({
   submitClaim,
   loadNonce,
   saveNonce,
   newNonce,
-  nowMs = () => Date.now(),
+  nowMs = defaultNowMs,
   everyMs = DEFAULT_EVERY_SECONDS * 1000,
   maxMs = DEFAULT_MAX_HOURS * 60 * 60 * 1000,
   signal,
   sleepFn,
   onAttempt,
+  onAttemptStart,
+  onWatchdog,
+  watchdogMs = 0,
+  killGraceMs = DEFAULT_SUBMIT_KILL_GRACE_MS,
+  raceDeadline,
 } = {}) {
   if (typeof submitClaim !== 'function') throw new Error('submitClaim is required');
   if (typeof newNonce !== 'function') throw new Error('newNonce is required');
   const sleep = sleepFn || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const shouldRaceDeadline = raceDeadline ?? (nowMs === defaultNowMs);
   const startedMs = nowMs();
   let nonce = (loadNonce && loadNonce()) || newNonce();
   nonce = String(nonce);
@@ -244,18 +258,105 @@ export async function runFaucetClaimLoop({
     }
     const elapsed = nowMs() - startedMs;
     if (elapsed >= maxMs) {
-      return finish('max_hours', { startedMs, nowMs, attempts, nonce, phase, last, paid: false });
+      return finish('max_time', { startedMs, nowMs, attempts, nonce, phase, last, paid: false });
     }
 
+    const remainingMs = maxMs - elapsed;
     attempts += 1;
+
+    if (typeof onAttemptStart === 'function') {
+      await onAttemptStart({
+        attempt: attempts,
+        nonce,
+        elapsedMs: elapsed,
+        remainingMs,
+      });
+    }
+
     let res;
+    const ac = new AbortController();
+    const onParentAbort = () => ac.abort();
+    signal?.addEventListener('abort', onParentAbort, { once: true });
+
+    let watchdogTimer = null;
+    if (watchdogMs > 0 && typeof onWatchdog === 'function') {
+      const attemptStartedMs = nowMs();
+      watchdogTimer = setInterval(() => {
+        try {
+          onWatchdog({
+            attempt: attempts,
+            nonce,
+            waitedMs: nowMs() - attemptStartedMs,
+            remainingMs: maxMs - (nowMs() - startedMs),
+          });
+        } catch {}
+      }, watchdogMs);
+      watchdogTimer.unref?.();
+    }
+
+    const submitP = Promise.resolve().then(() => submitClaim(nonce, {
+      signal: ac.signal,
+      timeoutMs: remainingMs,
+    }));
+
+    const settleAfterAbort = async () => {
+      const cap = Math.max(0, Number(killGraceMs) || 0) + 2_000;
+      let settled = null;
+      try {
+        settled = await Promise.race([
+          submitP,
+          new Promise((resolve) => setTimeout(() => resolve({ __stillPending: true }), cap)),
+        ]);
+      } catch {
+        settled = null;
+      }
+      return settled && !settled.__stillPending ? settled : null;
+    };
+
     try {
-      res = await submitClaim(nonce);
+      if (signal?.aborted) {
+        ac.abort();
+        return finish('aborted', { startedMs, nowMs, attempts, nonce, phase, last, paid: false });
+      }
+
+      if (shouldRaceDeadline) {
+        const raced = await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            ac.abort();
+            resolve({ __maxTime: true });
+          }, Math.max(0, remainingMs));
+          submitP.then(
+            (value) => { clearTimeout(timer); resolve({ value }); },
+            (err) => { clearTimeout(timer); reject(err); },
+          );
+        });
+        if (raced?.__maxTime) {
+          const late = await settleAfterAbort();
+          // A result that arrived at the same moment as the deadline is still classified.
+          if (late && !late.__maxTime) {
+            res = late;
+          } else {
+            return finish('max_time', { startedMs, nowMs, attempts, nonce, phase, last, paid: false });
+          }
+        } else {
+          res = raced.value;
+        }
+      } else {
+        // Fake clocks skip the real-time race; classify the result first so a
+        // just-in-time paid / refused / 429 response is not dropped.
+        res = await submitP;
+      }
     } catch (err) {
       if (isAbortError(err) || signal?.aborted) {
+        if (nowMs() - startedMs >= maxMs) {
+          return finish('max_time', { startedMs, nowMs, attempts, nonce, phase, last, paid: false });
+        }
         return finish('aborted', { startedMs, nowMs, attempts, nonce, phase, last, paid: false });
       }
       res = { json: null, status: 0, error: err?.message || String(err), parseError: true };
+    } finally {
+      if (watchdogTimer) clearInterval(watchdogTimer);
+      signal?.removeEventListener('abort', onParentAbort);
     }
 
     const cls = classifyFaucetClaim(res?.json, res?.status, res || {});
@@ -290,11 +391,11 @@ export async function runFaucetClaimLoop({
       });
     }
 
-    const remainingMs = maxMs - (nowMs() - startedMs);
-    if (remainingMs <= 0) {
-      return finish('max_hours', { startedMs, nowMs, attempts, nonce, phase, last, paid: false });
+    const remainingAfterMs = maxMs - (nowMs() - startedMs);
+    if (remainingAfterMs <= 0) {
+      return finish('max_time', { startedMs, nowMs, attempts, nonce, phase, last, paid: false });
     }
-    const wait = waitMsForAttempt({ everyMs, retryAfterMs: cls.retryAfterMs, remainingMs });
+    const wait = waitMsForAttempt({ everyMs, retryAfterMs: cls.retryAfterMs, remainingMs: remainingAfterMs });
     if (wait > 0) {
       try {
         await sleep(wait, signal);

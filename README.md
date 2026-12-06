@@ -83,7 +83,7 @@ chmod +x flop_agent.sh flop-agent.mjs
 重點：
 
 - **領水**：測試網每個錢包每滾動 24 小時最多 10 FLOP，由 CLI（0.10.x）本機簽名後送出。預設在餘額已滿 1 FLOP 或已領過時會跳過。要領每日 10 FLOP 的 refill，水龍頭若公布 `minimumRefillSpendFlop`（目前為 0.5 FLOP），此錢包至少要先花過這麼多。全站每日額度很搶手，一般 `fund` 若收到 429 `daily_cap`（沒有扣款），會依伺服器的 retry-after 等候，最多 `FAUCET_MAX_ATTEMPTS`（預設 6）次，不會密集重試。CLI 逾時或結果不明：腳本會保留 nonce，之後用**同一個 nonce** 對帳，水龍頭保證同一 nonce 不會付兩次。
-- **強制迴圈領水**：`fund --force --every 5 --max-hours 6` 會忽略「餘額 ≥ 1 則跳過」，每隔指定秒數重試，直到到帳、被額度／冷卻／資格拒絕、收到 HTTP 429 或封鎖／濫用回覆，或達到時限。同一時間只會有一筆申請。佇列已滿、申請沒送到水龍頭（`faucet_busy`／`FAUCET_REFUSED`「did not reach the faucet」）時，依 CLI 0.10.5+ 的說明，該 nonce 可能已被消耗，所以等候後會改簽**較高的新 nonce**。一旦回覆已受理／排隊或結果不明，只對同一 nonce 對帳，不再另簽。若回應帶 `Retry-After`，會至少等那麼久。此模式較密集，有可能被水龍頭視為濫用。
+- **強制迴圈領水**：`fund --force --every 5 --max-hours 6` 會忽略「餘額 ≥ 1 則跳過」，每隔指定秒數重試，直到到帳、被額度／冷卻／資格拒絕、收到 HTTP 429 或封鎖／濫用回覆，或達到時限。同一時間只會有一筆申請。佇列已滿、申請沒送到水龍頭（`faucet_busy`／`FAUCET_REFUSED`「did not reach the faucet」）時，依 CLI 0.10.5+ 的說明，該 nonce 可能已被消耗，所以等候後會改簽**較高的新 nonce**。一旦回覆已受理／排隊或結果不明，只對同一 nonce 對帳，不再另簽。若回應帶 `Retry-After`，會至少等那麼久。CLI 逾時先送 SIGTERM，數秒後仍未結束則 SIGKILL；時限在送出途中也會檢查，到期以狀態 `max_time` 結束。此模式較密集，有可能被水龍頭視為濫用。
 - **閘道註冊仍未開放，但錢包直連推論已可用**：截至 2026-12-01，測試網閘道仍沒有開放錢包註冊（`/v1/enroll/wallet/challenge` 回 404），所以 `enroll`／一般的閘道 `infer` 還是會停下並說明原因。請改用 `session run --via force`，用同一個錢包直接向獨立礦工付費推理一次。官方 CLI 的 `flop agent credential` 會**另外建立並領水第二個錢包**，所以本腳本不使用它。
 - **憑證（voucher）**：付費推理向獨立礦工結算成功後，才會得到 voucher。只持有或領取測試 FLOP 不會得到憑證。查詢：`https://testnet.flopscan.io/api/accounts/<SS58>/vouchers`。瀏覽器交易連結請用 `https://testnet.flopscan.io/transactions/<hash>`（`/tx/` 會 404）。
 - Devnet 的活動不會帶到測試網，測試網也可能重置。
@@ -154,6 +154,16 @@ chmod +x flop_agent.sh flop-agent.mjs
 - `--model <slug>` 僅在你確定與註冊模型相同時使用
 
 每一步都會用**台北時間（UTC+8）**印出時間戳。凡是上鏈的項目，會盡量同時給出瀏覽器的**交易 URL** 與**區塊 URL**。閘道註冊本身不上鏈，腳本會明白寫出「沒有註冊交易」。
+
+## 領水強制迴圈逾時（2026-12-05，v1.6.0）
+
+先前若官方 CLI 在送出領水申請後忽略 `SIGTERM`，`spawnSync` 會一直卡住，`--max-hours` 也不會中止（時限只在每一輪開頭檢查）。v1.6.0 的修正：
+
+- 送申請改用非同步 spawn：逾時先送 `SIGTERM`，數秒後仍未結束則 `SIGKILL`（可行時含行程組），不會再無限等候
+- 每一輪送出時也檢查剩餘時限，到期會殺掉子行程，並以 `max_time` 寫入狀態檔後乾淨結束
+- 每次嘗試開始時就寫一筆日誌；若 CLI 仍在跑，每 30 秒再寫一行 watchdog，方便看出卡住
+
+nonce 重用、遇到 429／封鎖／資格拒絕就停，以及 `faucet_busy` 改簽較高 nonce（v1.5）的行為不變。
 
 ## 測試網錢包直連推論（2026-12-02，v1.5.0）
 

@@ -7,6 +7,7 @@
  * mainnet URLs must come from environment variables.
  */
 import { spawnSync } from 'node:child_process';
+import { spawnWithTimeout, DEFAULT_SIGKILL_GRACE_MS } from './spawn-timeout.mjs';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync, chmodSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -410,6 +411,26 @@ function runFlop(args, { env = {}, secretLog, timeout } = {}) {
     timeout: timeout || undefined,
     maxBuffer: 8 * 1024 * 1024,
     killSignal: 'SIGTERM',
+  });
+  if (secretLog) {
+    writeSecretFile(secretLog, `exit=${res.status}\nstdout:\n${res.stdout || ''}\nstderr:\n${res.stderr || ''}\n`);
+  }
+  return res;
+}
+
+/**
+ * Async CLI spawn for paths that must not hang. On timeout or abort: SIGTERM,
+ * then SIGKILL a few seconds later, including the process group when possible.
+ */
+async function runFlopAsync(args, { env = {}, secretLog, timeout, signal, killGraceMs } = {}) {
+  const bin = flopBin();
+  const res = await spawnWithTimeout(bin, args, {
+    env: { ...process.env, ...env },
+    cwd: ROOT,
+    timeout: timeout || 0,
+    signal,
+    killGraceMs: killGraceMs ?? DEFAULT_SIGKILL_GRACE_MS,
+    maxBuffer: 8 * 1024 * 1024,
   });
   if (secretLog) {
     writeSecretFile(secretLog, `exit=${res.status}\nstdout:\n${res.stdout || ''}\nstderr:\n${res.stderr || ''}\n`);
@@ -858,16 +879,19 @@ async function cmdStatus(ctx, { quietHealth = false } = {}) {
 // to reconcile it (the faucet never pays twice for one nonce); a new nonce is used only after
 // the previous claim reached a final result. 429 daily_cap responses are not a payment, so we
 // wait the server's retry_after and try again a bounded number of times (FAUCET_MAX_ATTEMPTS).
-function submitTestnetFaucetClaim(ctx, password, nonce) {
-  const res = runFlop([
+async function submitTestnetFaucetClaim(ctx, password, nonce, { signal, timeoutMs } = {}) {
+  const timeout = timeoutMs == null ? 180_000 : Math.max(1, Number(timeoutMs) || 1);
+  const res = await runFlopAsync([
     '--offline', '--network', 'testnet', '--keystore', ctx.keystore, '--password-env', 'FLOP_KEY_PASSWORD',
     '--json', 'faucet', 'request', '--nonce', String(nonce),
-  ], { env: { FLOP_KEY_PASSWORD: password }, timeout: 180_000 });
-  const timedOut = Boolean(res.error && /TIMEOUT/i.test(String(res.error.code || res.error.message || res.error)))
-    || res.signal === 'SIGTERM';
+  ], { env: { FLOP_KEY_PASSWORD: password }, timeout, signal });
+  const timedOut = Boolean(res.timedOut)
+    || Boolean(res.error && /TIMEOUT/i.test(String(res.error.code || res.error.message || res.error)))
+    || res.signal === 'SIGTERM'
+    || res.signal === 'SIGKILL';
   const json = parseFlopCliJson(res.stdout, res.stderr);
   return {
-    status: (json && json.status) || res.status || (timedOut ? 0 : 0),
+    status: (json && json.status) || res.status || 0,
     json,
     parseError: !json,
     timeout: timedOut,
@@ -933,7 +957,15 @@ async function cmdFundTestnetLoop(ctx, info, loop, { balanceBefore } = {}) {
         pendingFaucetNonce: nonce,
       });
     },
-    submitClaim: (nonce) => submitTestnetFaucetClaim(ctx, password, nonce),
+    submitClaim: (nonce, opts = {}) => submitTestnetFaucetClaim(ctx, password, nonce, opts),
+    watchdogMs: 30_000,
+    killGraceMs: DEFAULT_SIGKILL_GRACE_MS,
+    onAttemptStart: ({ attempt, nonce, remainingMs }) => {
+      log(`第 ${attempt} 次送出領取（nonce ${nonce}），時限剩餘 ${Math.max(0, Math.ceil(remainingMs / 1000))} 秒…`);
+    },
+    onWatchdog: ({ attempt, nonce, waitedMs, remainingMs }) => {
+      log(`第 ${attempt} 次仍在等候 CLI（nonce ${nonce}），已過 ${Math.round(waitedMs / 1000)} 秒，時限剩餘 ${Math.max(0, Math.ceil(remainingMs / 1000))} 秒…`);
+    },
     onAttempt: async ({ attempt, nonce, submittedNonce, rotated, phase, classification: cls, elapsedMs }) => {
       const shortMsg = String(cls.msg || cls.code || cls.reason || '').slice(0, 280);
       log(`第 ${attempt} 次（nonce ${submittedNonce}）${rotated ? (cls.kind === 'did_not_reach' ? `；申請可能沒進佇列且 nonce 可能已用掉，等候後改簽較高的 ${nonce}` : `；水龍頭表示此 nonce 無效，改簽 ${nonce}`) : ''}：kind=${cls.kind} http=${cls.http || '-'} code=${cls.code || '-'} tx=${cls.txHash || '-'} ${shortMsg}`);
@@ -960,7 +992,8 @@ async function cmdFundTestnetLoop(ctx, info, loop, { balanceBefore } = {}) {
   status.attempts = result.attempts;
   status.nonce = result.nonce;
   status.phase = result.phase;
-  status.stopReason = result.stopReason;
+  status.stopReason = (result.stopReason === 'max_hours') ? 'max_time' : result.stopReason;
+  if (status.stopReason === 'max_time') status.status = 'max_time';
   status.txHash = result.txHash;
   status.txUrl = result.txHash ? explorerTxUrl(ctx.net, result.txHash) : null;
   status.amount = result.amount;
@@ -995,7 +1028,7 @@ async function cmdFundTestnetLoop(ctx, info, loop, { balanceBefore } = {}) {
       lastReconciledFaucetNonce: result.nonce,
     });
     log(`已停止：水龍頭明確拒絕（額度／冷卻／資格，kind=${result.last?.kind} code=${result.last?.code || '-'}）。共嘗試 ${result.attempts} 次。`);
-  } else if (result.stopReason === 'max_hours') {
+  } else if (result.stopReason === 'max_time' || result.stopReason === 'max_hours') {
     saveState(ctx.stateFile, {
       address: info.address,
       network: 'testnet',

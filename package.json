@@ -1,6 +1,6 @@
 {
   "name": "flop-agent",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "private": true,
   "type": "module",
   "description": "FLOP Devnet/Testnet agent helper: wallet, faucet (signed testnet claim), gateway enrollment, one inference, durable wallet-direct session, signed offer precheck, settlement status",
@@ -13,7 +13,7 @@
   "scripts": {
     "start": "node flop-agent.mjs",
     "status": "node flop-agent.mjs status",
-    "test": "node --check flop-agent.mjs && node --check retry.mjs && node --check durable-session.mjs && node --check faucet-claim.mjs && node --check session-offers.mjs && node retry.test.mjs && node durable-session.test.mjs && node faucet-claim.test.mjs && node session-offers.test.mjs"
+    "test": "node --check flop-agent.mjs && node --check retry.mjs && node --check durable-session.mjs && node --check faucet-claim.mjs && node --check session-offers.mjs && node --check spawn-timeout.mjs && node retry.test.mjs && node durable-session.test.mjs && node faucet-claim.test.mjs && node session-offers.test.mjs && node spawn-timeout.test.mjs"
   },
   "dependencies": {
     "@flop-labs/cli": "^0.10.8",

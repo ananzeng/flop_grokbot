@@ -3,6 +3,9 @@
  * Does not claim, spend, or touch wallets.
  */
 import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   parseFundLoopOptions,
   parseFlopCliJson,
@@ -17,6 +20,7 @@ import {
   DEFAULT_EVERY_SECONDS,
   DEFAULT_MAX_HOURS,
 } from './faucet-claim.mjs';
+import { spawnWithTimeout } from './spawn-timeout.mjs';
 
 let passed = 0;
 let failed = 0;
@@ -333,13 +337,83 @@ test('loop stops when the time cap is reached', async () => {
   });
   assert.ok(calls >= 2);
   assert.ok(calls <= 4);
-  assert.equal(result.stopReason, 'max_hours');
+  assert.equal(result.stopReason, 'max_time');
   assert.equal(result.paid, false);
 });
 
 test('default interval and cap match the requested 5s / 6h mode', () => {
   assert.equal(DEFAULT_EVERY_SECONDS, 5);
   assert.equal(DEFAULT_MAX_HOURS, 6);
+});
+
+test('loop logs a start line before each submit', async () => {
+  const starts = [];
+  const result = await runFaucetClaimLoop({
+    everyMs: 0,
+    maxMs: 60_000,
+    newNonce: () => 'n-start',
+    submitClaim: async () => ({ status: 200, json: { ok: true, txHash: '0xstart', amount: 10 } }),
+    sleepFn: async () => {},
+    onAttemptStart: (ev) => { starts.push(ev); },
+  });
+  assert.equal(result.stopReason, 'paid');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].attempt, 1);
+  assert.equal(starts[0].nonce, 'n-start');
+  assert.ok(starts[0].remainingMs > 0);
+});
+
+test('loop returns max_time within the deadline when the CLI ignores SIGTERM', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'flop-faucet-stall-'));
+  const starts = [];
+  try {
+    const script = join(dir, 'ignore-sigterm.mjs');
+    writeFileSync(script, [
+      'process.on("SIGTERM", () => {});',
+      'process.on("SIGINT", () => {});',
+      'setInterval(() => {}, 10_000);',
+    ].join('\n'), 'utf8');
+
+    const start = Date.now();
+    let childPid = null;
+    const result = await runFaucetClaimLoop({
+      everyMs: 0,
+      maxMs: 800,
+      killGraceMs: 300,
+      newNonce: () => 'n-stall',
+      submitClaim: (_nonce, opts = {}) => spawnWithTimeout(process.execPath, [script], {
+        timeout: opts.timeoutMs ?? 180_000,
+        signal: opts.signal,
+        killGraceMs: 300,
+        forceResolveMs: 500,
+      }).then((res) => {
+        childPid = res.pid;
+        return {
+          json: null,
+          status: 0,
+          timeout: res.timedOut,
+          error: 'CLI wait timed out',
+          parseError: true,
+        };
+      }),
+      onAttemptStart: (ev) => { starts.push(ev); },
+      sleepFn: async () => {},
+    });
+    const elapsed = Date.now() - start;
+    assert.equal(result.stopReason, 'max_time');
+    assert.equal(result.paid, false);
+    assert.ok(starts.length >= 1, 'stall watchdog should log a start line for the hung attempt');
+    assert.equal(starts[0].nonce, 'n-stall');
+    assert.ok(elapsed < 4000, `loop should return within the deadline; elapsed ${elapsed}ms`);
+    assert.ok(elapsed >= 700, `should wait until the cap; elapsed ${elapsed}ms`);
+    if (childPid) {
+      let alive = true;
+      try { process.kill(childPid, 0); } catch { alive = false; }
+      assert.equal(alive, false, `child pid ${childPid} still alive after max_time`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 await run();
