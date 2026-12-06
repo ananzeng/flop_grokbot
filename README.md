@@ -12,7 +12,7 @@
 - 能連到官方端點：`https://faucet.flop.network`、`https://api.flop.network`、`https://rpc.devnet.flop.network`、`https://explorer.devnet.flop.network`
 - 不需要 NVIDIA GPU，也不需要瀏覽器登入或驗證碼（匿名 25 FLOP 這條是 HTTP API）
 
-建議版本：腳本依賴 `@flop-labs/cli` **0.10.8 或更新**（官方要求測試網至少 0.8.3；0.10.x 才有測試網簽名領水與目前 runtime。0.10.8 的 SDK 會在未指定時把直連通道開成 3600 區塊，並提供不需錢包的 `listDirectSessionOffers`）。較舊的版本無法對應後來的 runtime。
+建議版本：腳本依賴 `@flop-labs/cli` **0.11.0 或更新**（內含 `@flop-labs/sdk` 0.15.0）。測試網 runtime 已升到 1014047，SDK 0.14.x（CLI 0.10.x）只接受到 1014042，會直接報 `Unsupported runtime spec version 1014047`；SDK 0.15.0 起接受 1013000–1014047。官方要求測試網至少 0.8.3；0.10.x 才有測試網簽名領水；SDK 在未指定時會把直連通道開成 3600 區塊，並提供不需錢包的 `listDirectSessionOffers`。較舊的版本無法對應後來的 runtime。
 
 ## 安裝
 
@@ -270,7 +270,7 @@ export FLOP_EXPLORER_URL=
 | HTTP 524 或請求逾時 | 多半是邊緣／閘道逾時，不代表鏈上一定沒入帳或收據一定失敗。 | 腳本會先查收據與鏈上 nonce，確認未被接受才用同一把 Idempotency-Key 再送。若收據已是 released（未扣款），改用新的 key，並遵守回應裡的 Retry-After（例如 Cloudflare 524 常要求等 120 秒）。**不要**另外再送一次付費推論。也可用 `status` 查。 |
 | 收據狀態 `released` | 閘道已釋放保留額度，常見於回應 503 且沒有 `channel_id`，通常不會上鏈扣款。這是終態，不是「還在結算」。 | 腳本不會空等，也不會重送同一把 Idempotency-Key；確認未扣款後才會用新的 key 再試。 |
 | 水龍頭冷卻／每日上限 | 同一地址匿名檔約 24 小時一次。 | 已領過或餘額已滿 1 FLOP 會跳過。若回覆有重置時間，會等到那時再試同一個錢包；沒有重置時間則停止並說明，不會密集重打。不要改開新錢包迴圈領水。 |
-| `RUNTIME_INCOMPATIBLE` | CLI 太舊，對不上鏈上 runtime。 | 在腳本目錄重新 `npm install`，確認 `@flop-labs/cli` 為 0.10.8 或更新。 |
+| `RUNTIME_INCOMPATIBLE` | CLI 太舊，對不上鏈上 runtime。 | 在腳本目錄重新 `npm install`，確認 `@flop-labs/cli` 為 0.11.0 或更新（`npm ls @flop-labs/sdk` 應為 0.15.0 以上）。錯誤訊息像 `Unsupported runtime spec version 1014047; qualified spec versions are 1013000…1014017` 就是這個情況。 |
 | RPC 健康檢查放棄（`RPC_SLOW_GAVE_UP`） | 測試網 RPC 在約 30 分鐘內沒有連續 3 次於 15 秒內回應。 | 腳本此時**還沒開通道、也還沒花錢**。稍後再跑同一個錢包的 `session run` 即可。 |
 | 直連通道停在 `PendingAck` | 已送出 forceOpen，但礦工沒有 ack。 | 不要再送一次 forceOpen。用同一個錢包執行 `session expire` 取回押金。 |
 | 直連通道已 `Open` 但推理無法完成 | 礦工已 ack，但目前區塊已超過 openedAt + max-duration（區塊）仍無法結算。 | 不要再送一次 forceOpen。等到時限後用 `session timeout` 取回押金。 |
